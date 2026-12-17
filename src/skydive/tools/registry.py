@@ -1,4 +1,4 @@
-"""Central ToolRegistry combining all 17 structured macOS tool handlers."""
+"""Central ToolRegistry combining all 18 structured macOS tool handlers."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ class ToolRegistry(AppToolsMixin, BrowserToolsMixin, UIToolsMixin, SystemToolsMi
         self._browser_focused_via_open_app = None
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        """Return OpenAI function-calling schemas for all 17 macOS tools."""
+        """Return OpenAI function-calling schemas for all 18 macOS tools."""
         return get_tool_schemas()
 
     def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -91,6 +91,7 @@ class ToolRegistry(AppToolsMixin, BrowserToolsMixin, UIToolsMixin, SystemToolsMi
             "window_control": self._window_control,
             "click_ui_element": self._click_ui_element,
             "keyboard_input": self._keyboard_input,
+            "app_menu": self._app_menu,
             "run_applescript": self._run_applescript,
             "run_shell": self._run_shell,
         }

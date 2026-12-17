@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -145,9 +146,23 @@ class UIToolsMixin:
                 elif "youtube.com/shorts/" in el_url:
                     tag = " [SHORT]"
             desc = f'"{label}"' if label else ""
-            if val and val != label:
-                desc = f'{desc} value="{val}"'.strip()
-            lines.append(f"[{el['id']}] {role}{tag} {desc}".strip())
+            if role == "AXCheckBox" and val in {"0", "1"}:
+                state_flag = " [checked]" if val == "1" else " [unchecked]"
+            else:
+                state_flag = ""
+                if val and val != label:
+                    desc = f'{desc} value="{val}"'.strip()
+            flags: list[str] = []
+            if state_flag:
+                flags.append(state_flag.strip())
+            if el.get("enabled") is False:
+                flags.append("[disabled]")
+            if el.get("selected") is True:
+                flags.append("[selected]")
+            if el.get("focused") is True:
+                flags.append("[focused]")
+            flag_str = f" {' '.join(flags)}" if flags else ""
+            lines.append(f"[{el['id']}] {role}{tag}{flag_str} {desc}".strip())
         return "\n".join(lines)
 
     def _observe_ui_after_action(
@@ -439,10 +454,72 @@ class UIToolsMixin:
         out.update(post_obs)
         return out
 
-    def _window_control(self, action: str, app_name: str = "") -> dict[str, Any]:
+    def _window_control(self, action: str, app_name: str = "", window_title: str = "") -> dict[str, Any]:
         act = action.strip().lower()
+        valid_actions = {
+            "list_windows",
+            "list",
+            "focus_window",
+            "focus",
+            "left_half",
+            "right_half",
+            "top_half",
+            "bottom_half",
+            "maximize",
+            "center",
+            "minimize",
+            "fullscreen",
+            "restore",
+        }
+        if act not in valid_actions:
+            return {
+                "ok": False,
+                "error": (
+                    f"Unsupported window_control action '{action}'. "
+                    "Allowed: list_windows, focus_window, left_half, right_half, top_half, "
+                    "bottom_half, maximize, center, minimize, fullscreen, restore. "
+                    "To open a new window or run an app command, use app_menu or keyboard_input (e.g. cmd+n)."
+                ),
+            }
         target_pid: int | None = None
         front_app = ""
+
+        if act in {"list_windows", "list"}:
+            if app_name.strip():
+                target = resolve_app_name(app_name)
+                try:
+                    st = self.bridge.get_state()
+                    for entry in st.get("running_app_list", []) or []:
+                        if isinstance(entry, dict) and _norm_app_key(str(entry.get("name", ""))) == _norm_app_key(target):
+                            raw_p = entry.get("pid")
+                            if isinstance(raw_p, int) and raw_p > 0:
+                                target_pid = raw_p
+                                break
+                except Exception:
+                    target_pid = None
+                if target_pid is None:
+                    return {"ok": True, "action": "list", "windows": [], "count": 0}
+            return self.bridge.list_windows(pid=target_pid)
+
+        if act in {"focus_window", "focus"} or (act == "restore" and bool(window_title.strip())):
+            if app_name.strip():
+                target = resolve_app_name(app_name)
+                try:
+                    st = self.bridge.get_state()
+                    for entry in st.get("running_app_list", []) or []:
+                        if isinstance(entry, dict) and _norm_app_key(str(entry.get("name", ""))) == _norm_app_key(target):
+                            raw_p = entry.get("pid")
+                            if isinstance(raw_p, int) and raw_p > 0:
+                                target_pid = raw_p
+                                break
+                except Exception:
+                    target_pid = None
+                if target_pid is None and not window_title.strip():
+                    open_res = self._open_app(target)
+                    if not open_res.get("ok"):
+                        return open_res
+                    return {"ok": True, "action": "focus", "app": target}
+            return self.bridge.focus_window(title=window_title, pid=target_pid)
 
         if app_name.strip():
             target = resolve_app_name(app_name)
@@ -478,9 +555,11 @@ class UIToolsMixin:
         self,
         element_id: int,
         double_click: bool = False,
+        right_click: bool = False,
         text: str = "",
         press_enter: bool = False,
         target_label: str = "",
+        slider_value: str = "",
     ) -> dict[str, Any]:
         requested_id = int(element_id)
         elem = self.ui_cache.get(requested_id)
@@ -488,9 +567,20 @@ class UIToolsMixin:
         reconciled_from_id: int | None = None
         if target_label.strip():
             want = target_label.strip().lower()
+            elem_label_str = str(elem.get("label", "")).strip() if elem is not None else ""
+            elem_hay = (
+                f"{elem_label_str} {elem.get('value', '')}".strip().lower()
+                if elem is not None
+                else ""
+            )
+            want_tokens = {t for t in re.findall(r"[a-z0-9]+", want) if len(t) >= 2}
+            hay_tokens = {t for t in re.findall(r"[a-z0-9]+", elem_hay) if len(t) >= 2}
             cur_matches = elem is not None and (
-                want == str(elem.get("label", "")).strip().lower()
-                or want in f"{elem.get('label', '')} {elem.get('value', '')}".lower()
+                (elem_label_str == "" and str(elem.get("value", "")).strip() == "")
+                or want == elem_label_str.lower()
+                or want in elem_hay
+                or (bool(elem_label_str) and elem_label_str.lower() in want)
+                or bool(want_tokens & hay_tokens)
             )
             if not cur_matches:
                 restrict_to_inputs = bool(text) and elem is not None and str(elem.get("role", "")) in _INPUT_UI_ROLES
@@ -506,10 +596,42 @@ class UIToolsMixin:
                     resolved_id = int(elem.get("id", requested_id))
                     if resolved_id != requested_id:
                         reconciled_from_id = requested_id
+                else:
+                    sub_matches = [
+                        e
+                        for e in self.ui_cache.values()
+                        if str(e.get("role", "")) != "AXStaticText"
+                        and (not restrict_to_inputs or str(e.get("role", "")) in _INPUT_UI_ROLES)
+                        and want in str(e.get("label", "")).strip().lower()
+                    ]
+                    if len(sub_matches) == 1:
+                        elem = sub_matches[0]
+                        resolved_id = int(elem.get("id", requested_id))
+                        if resolved_id != requested_id:
+                            reconciled_from_id = requested_id
+                    elif elem is not None:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"Label mismatch: element [{requested_id}] is {elem.get('role', '')} "
+                                f"'{elem_label_str}', not '{target_label}'. Did NOT click it. "
+                                f"Call list_ui_elements(query={target_label!r}) or scroll_view to locate '{target_label}'."
+                            ),
+                        }
         if elem is None:
             return {
                 "ok": False,
                 "error": f"Element ID {element_id} not found. Call list_ui_elements first to see valid IDs.",
+            }
+        if elem.get("enabled") is False:
+            return {
+                "ok": False,
+                "disabled": True,
+                "error": (
+                    f"Element [{resolved_id}] '{elem.get('label', '')}' is currently DISABLED and cannot be clicked yet. "
+                    "Fill any remaining empty input fields or required checkboxes first "
+                    "(call click_ui_element on each field by its [id] with text=...), then retry."
+                ),
             }
 
         prev_app = self.ui_cache_app
@@ -524,27 +646,78 @@ class UIToolsMixin:
             except Exception:
                 pass
 
+        elem_role = str(elem.get("role", ""))
+        elem_label = str(elem.get("label", ""))
+        prev_web_url = self.ui_cache_web_url
+
+        if slider_value.strip() and elem_role == "AXSlider":
+            sv_res = self.bridge.set_value(
+                x=int(elem["x"]),
+                y=int(elem["y"]),
+                value=slider_value.strip(),
+                pid=self.ui_cache_pid,
+                role="AXSlider",
+            )
+            if not sv_res.get("ok"):
+                return sv_res
+            post_obs = self._observe_ui_after_action(
+                prev_app,
+                prev_window,
+                prev_elements,
+                settle_sec=0.15,
+                clicked_role=elem_role,
+                clicked_label=elem_label,
+                target_pid=self.ui_cache_pid,
+            )
+            out_sv: dict[str, Any] = {
+                "ok": True,
+                "clicked": {
+                    "id": resolved_id,
+                    "role": elem_role,
+                    "label": elem_label,
+                    "x": elem.get("x"),
+                    "y": elem.get("y"),
+                },
+                "set_value": sv_res,
+            }
+            out_sv.update(post_obs)
+            submit_hint = self._maybe_submit_button_hint(prev_web_url, post_obs)
+            if submit_hint:
+                out_sv["next_step_hint"] = (
+                    "Form control updated (slider adjusted) and the page has NOT submitted or saved yet. "
+                    "Use the refreshed [id] list in ui_elements_preview directly (no need to call list_ui_elements) "
+                    "to click any remaining checkbox/radio or Save/Submit button now."
+                )
+            return out_sv
+
         effective_double = (
             False
-            if str(elem.get("role", "")) in {"AXCheckBox", "AXRadioButton"}
+            if (right_click or elem_role in {"AXCheckBox", "AXRadioButton"})
             else bool(double_click)
         )
-        res = self.bridge.click(
-            x=int(elem["x"]),
-            y=int(elem["y"]),
-            double=effective_double,
-            pid=self.ui_cache_pid,
-            role=str(elem.get("role", "")),
-        )
+        if right_click:
+            res = self.bridge.click(
+                x=int(elem["x"]),
+                y=int(elem["y"]),
+                double=False,
+                right=True,
+                pid=self.ui_cache_pid,
+                role=elem_role,
+            )
+        else:
+            res = self.bridge.click(
+                x=int(elem["x"]),
+                y=int(elem["y"]),
+                double=effective_double,
+                pid=self.ui_cache_pid,
+                role=elem_role,
+            )
         if not res.get("ok"):
             return res
 
-        elem_role = str(elem.get("role", ""))
-        elem_label = str(elem.get("label", ""))
         link_url = str(elem.get("url") or "").strip()
         target_pid = self.ui_cache_pid
         target_app = self.ui_cache_app
-        prev_web_url = self.ui_cache_web_url
         typed_res: dict[str, Any] | None = None
         skipped_text_non_input = False
         if text:
@@ -676,14 +849,24 @@ class UIToolsMixin:
             if submit_hint:
                 out["next_step_hint"] = submit_hint
         elif elem_role in {"AXCheckBox", "AXRadioButton"}:
-            submit_hint = self._maybe_submit_button_hint(prev_web_url, post_obs)
-            if submit_hint:
-                out["next_step_hint"] = (
-                    "Form control updated and the page has NOT submitted or navigated yet. "
-                    "If another control (checkbox/radio) or a Save/Submit button visible in ui_elements_preview is still undone, "
-                    "call click_ui_element on it now."
-                )
+            out["next_step_hint"] = (
+                "Form control updated (page has not submitted or navigated). "
+                "Continue only if the user requested additional controls or a Save/Submit click."
+            )
         return out
+
+    def _find_submit_button(self) -> dict[str, Any] | None:
+        action_keywords = ("save", "submit", "confirm", "apply", "continue", "done", "update", "create", "publish", "post")
+        return next(
+            (
+                el
+                for el in self.ui_cache.values()
+                if el.get("role") == "AXButton"
+                and el.get("enabled") is not False
+                and any(kw in str(el.get("label", "")).lower() for kw in action_keywords)
+            ),
+            None,
+        )
 
     def _maybe_submit_button_hint(
         self, prev_web_url: str, post_obs: dict[str, Any]
@@ -697,18 +880,14 @@ class UIToolsMixin:
         win_changed = bool(post_obs.get("ui_diff", {}).get("window_transition"))
         if url_changed or win_changed:
             return None
-        action_keywords = ("save", "submit", "confirm", "apply", "continue", "done", "update", "create")
-        has_submit_btn = any(
-            el.get("role") == "AXButton"
-            and any(kw in str(el.get("label", "")).lower() for kw in action_keywords)
-            for el in self.ui_cache.values()
-        )
-        if not has_submit_btn:
+        submit_btn = self._find_submit_button()
+        if submit_btn is None:
             return None
+        btn_lbl = str(submit_btn.get("label") or submit_btn.get("role") or "")
         return (
-            "Text was typed into the field and the page did not navigate. "
-            "If the user asked to click a button such as Save/Submit visible in ui_elements_preview, "
-            "call click_ui_element on that button now."
+            f'Text was typed into the field and the page did not navigate. '
+            f'Save/Submit button [{submit_btn["id"]}] "{btn_lbl}" has NOT been clicked yet — '
+            f'if the user asked to click it, call click_ui_element(target_label="{btn_lbl}", element_id={submit_btn["id"]}) now.'
         )
 
     def _keyboard_input(
@@ -768,9 +947,23 @@ class UIToolsMixin:
                 if submit_hint:
                     results["next_step_hint"] = submit_hint
                 elif not hotkey.strip():
-                    results["next_step_hint"] = (
-                        "Text has been typed into the focused field (nothing has been selected, copied, or saved yet). "
-                        "If the user asked for any follow-up step (such as a shortcut via keyboard_input(hotkey='cmd+a'/'cmd+c'/'cmd+s') "
-                        "or clicking a button), call that tool now before replying."
-                    )
+                    empty_inputs = [
+                        el
+                        for el in self.ui_cache.values()
+                        if el.get("role") in _INPUT_UI_ROLES and not str(el.get("value") or "").strip()
+                    ]
+                    if empty_inputs:
+                        nxt = empty_inputs[0]
+                        nxt_lbl = str(nxt.get("label") or nxt.get("role") or "")
+                        results["next_step_hint"] = (
+                            f'Text typed. Another input field is still empty: [{nxt["id"]}] {nxt.get("role", "")} "{nxt_lbl}". '
+                            f'Call click_ui_element(target_label="{nxt_lbl}", element_id={nxt["id"]}, text=..., press_enter=...) '
+                            "to type into it — do NOT call keyboard_input without clicking that field first."
+                        )
+                    else:
+                        results["next_step_hint"] = (
+                            "Text has been typed into the focused field (nothing has been selected, copied, or saved yet). "
+                            "If the user asked for any follow-up step (such as a shortcut via keyboard_input(hotkey='cmd+a'/'cmd+c'/'cmd+s') "
+                            "or clicking a button), call that tool now before replying."
+                        )
         return results

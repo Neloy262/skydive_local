@@ -88,8 +88,9 @@ func cmdState() {
     let screenFrame = targetScreen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
     let windowTitle = getWindowTitle(for: pid)
     let selectedText = getSelectedText(for: pid)
+    let focusedElem = getFocusedElementSummary(for: pid)
 
-    printJSON([
+    var payload: [String: Any] = [
         "frontmost_app": appName,
         "bundle_id": bundleId,
         "pid": Int(pid),
@@ -100,7 +101,29 @@ func cmdState() {
         "screen_width": Int(screenFrame.width),
         "screen_height": Int(screenFrame.height),
         "screens": allScreensSnapshot()
-    ])
+    ]
+    if let focused = focusedElem {
+        payload["focused_element"] = focused
+    }
+    printJSON(payload)
+}
+
+private func enrichStateFields(_ item: inout [String: Any], element: AXUIElement, role: String) {
+    if axBoolAttr(element, kAXEnabledAttribute) == false {
+        item["enabled"] = false
+    }
+    if axBoolAttr(element, kAXSelectedAttribute) == true {
+        item["selected"] = true
+    }
+    if axBoolAttr(element, kAXFocusedAttribute) == true {
+        item["focused"] = true
+    }
+    if role == "AXCheckBox" {
+        let subrole = axStringAttr(element, kAXSubroleAttribute)
+        if subrole == "AXSwitch" {
+            item["subrole"] = "AXSwitch"
+        }
+    }
 }
 
 // MARK: - Query Filtering Helpers
@@ -283,9 +306,12 @@ func cmdUITree(_ args: [String]) {
 
             let role = axStringAttr(curr, kAXRoleAttribute)
             if interestingRoles.contains(role) {
+                let compactFormControl = role == "AXCheckBox" || role == "AXRadioButton" || role == "AXSlider" || role == "AXPopUpButton" || role == "AXButton" || role == "AXMenuItem"
+                let minW: CGFloat = compactFormControl ? 8 : 14
+                let minH: CGFloat = compactFormControl ? 8 : 12
                 if let pos = axPointAttr(curr, kAXPositionAttribute),
                    let sz = axSizeAttr(curr, kAXSizeAttribute),
-                   sz.width >= 14 && sz.height >= 12 {
+                   sz.width >= minW && sz.height >= minH {
 
                     let clickX: Int
                     if role == "AXLink" && sz.width > 240 {
@@ -338,6 +364,7 @@ func cmdUITree(_ args: [String]) {
                                 "w": Int(sz.width),
                                 "h": Int(sz.height)
                             ]
+                            enrichStateFields(&item, element: curr, role: role)
                             if !linkUrl.isEmpty {
                                 item["url"] = linkUrl
                             }
@@ -373,6 +400,7 @@ func cmdUITree(_ args: [String]) {
                                     "w": Int(sz.width),
                                     "h": Int(sz.height)
                                 ]
+                                enrichStateFields(&item, element: curr, role: role)
                                 if !linkUrl.isEmpty {
                                     item["url"] = linkUrl
                                 }
@@ -445,11 +473,30 @@ func cmdUITree(_ args: [String]) {
     let maxStatic = hasQuery ? 40 : 12
     let collectCap = hasQuery ? maxVisited : maxElements
 
+    let queryWantsChrome = hasQuery && (
+        rawQuery.contains("close")
+        || rawQuery.contains("minimize")
+        || rawQuery.contains("zoom")
+        || rawQuery.contains("fullscreen")
+    )
+
     var visitedCount = 0
     var inputElements: [[String: Any]] = []
     var otherInteractive: [[String: Any]] = []
     var staticElements: [[String: Any]] = []
-    var queue: [(AXUIElement, Int)] = [(windowElem, 0)]
+    var keptRows: [(y: Int, label: String)] = []
+    var visitedSet = AXVisitedSet()
+    var queue: [(AXUIElement, Int)] = []
+
+    let overlays = collectActiveOverlayRoots(appElem: appElem, windowElem: windowElem)
+    for ov in overlays {
+        if visitedSet.insert(ov) {
+            queue.append((ov, 0))
+        }
+    }
+    if visitedSet.insert(windowElem) {
+        queue.append((windowElem, 0))
+    }
     var head = 0
 
     while head < queue.count && visitedCount < maxVisited && (inputElements.count + otherInteractive.count) < collectCap {
@@ -463,12 +510,39 @@ func cmdUITree(_ args: [String]) {
                let sz = axSizeAttr(curr, kAXSizeAttribute),
                sz.width > 2 && sz.height > 2 && (pos.x + sz.width) >= 0 && (pos.y + sz.height) >= 0 {
 
-                let label = extractRichLabel(curr, role: role)
+                var label = extractRichLabel(curr, role: role)
                 let value = cleanText(axStringAttr(curr, kAXValueAttribute), maxLen: 80)
+                let centerX = Int(pos.x + sz.width / 2.0)
+                let centerY = Int(pos.y + sz.height / 2.0)
 
                 var keep = true
-                if role == "AXStaticText" {
-                    if staticElements.count >= maxStatic || (label.isEmpty && value.isEmpty) || label.count > 100 {
+                if isWindowChromeTrafficLight(curr, role: role) {
+                    if queryWantsChrome {
+                        label = trafficLightLabel(axStringAttr(curr, kAXSubroleAttribute))
+                    } else {
+                        keep = false
+                    }
+                } else if role == "AXRow" {
+                    let rowSelectable = axBoolAttr(curr, kAXSelectedAttribute) != nil
+                    let acts = axActions(curr)
+                    let rowInteractive = rowSelectable || acts.contains("AXPress") || acts.contains("AXShowMenu") || sz.height <= 120
+                    if label.isEmpty || sz.width < 20 || sz.height < 12 || !rowInteractive {
+                        keep = false
+                    }
+                } else if role == "AXCell" {
+                    let lowLbl = label.lowercased()
+                    let dupRow = keptRows.contains { row in
+                        abs(row.y - centerY) <= 24 && (!lowLbl.isEmpty && (row.label == lowLbl || row.label.contains(lowLbl)))
+                    }
+                    if label.isEmpty || dupRow {
+                        keep = false
+                    }
+                } else if role == "AXStaticText" {
+                    let textCandidate = (!label.isEmpty ? label : value).lowercased()
+                    let dupRowText = !textCandidate.isEmpty && keptRows.contains { row in
+                        abs(row.y - centerY) <= 24 && row.label.contains(textCandidate)
+                    }
+                    if staticElements.count >= maxStatic || (label.isEmpty && value.isEmpty) || label.count > 100 || dupRowText {
                         keep = false
                     }
                 } else if label.isEmpty && value.isEmpty && !inputRoles.contains(role) {
@@ -476,9 +550,7 @@ func cmdUITree(_ args: [String]) {
                 }
 
                 if keep {
-                    let centerX = Int(pos.x + sz.width / 2.0)
-                    let centerY = Int(pos.y + sz.height / 2.0)
-                    let item: [String: Any] = [
+                    var item: [String: Any] = [
                         "role": role,
                         "label": label,
                         "value": value,
@@ -487,6 +559,10 @@ func cmdUITree(_ args: [String]) {
                         "w": Int(sz.width),
                         "h": Int(sz.height)
                     ]
+                    enrichStateFields(&item, element: curr, role: role)
+                    if role == "AXRow" {
+                        keptRows.append((y: centerY, label: label.lowercased()))
+                    }
                     if role == "AXStaticText" {
                         staticElements.append(item)
                     } else if inputRoles.contains(role) {
@@ -502,7 +578,9 @@ func cmdUITree(_ args: [String]) {
             if let children = axCopyAttr(curr, kAXChildrenAttribute) as? [AXUIElement] {
                 for child in children {
                     if queue.count >= maxVisited * 2 { break }
-                    queue.append((child, depth + 1))
+                    if visitedSet.insert(child) {
+                        queue.append((child, depth + 1))
+                    }
                 }
             }
         }

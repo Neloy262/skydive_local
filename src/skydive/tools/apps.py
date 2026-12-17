@@ -256,3 +256,85 @@ class AppToolsMixin:
         if proc.returncode != 0:
             return {"ok": False, "error": proc.stderr.strip() or "Failed to create Apple Note"}
         return {"ok": True, "title": title}
+
+    def _app_menu(
+        self,
+        action: str,
+        path: str = "",
+        app_name: str = "",
+        query: str = "",
+    ) -> dict[str, Any]:
+        act = action.strip().lower()
+        target_pid: int | None = None
+        if app_name.strip():
+            target = resolve_app_name(app_name)
+            try:
+                st = self.bridge.get_state()
+                for entry in st.get("running_app_list", []) or []:
+                    if isinstance(entry, dict) and _norm_app_key(str(entry.get("name", ""))) == _norm_app_key(target):
+                        raw_p = entry.get("pid")
+                        if isinstance(raw_p, int) and raw_p > 0:
+                            target_pid = raw_p
+                            break
+            except Exception:
+                target_pid = None
+            if target_pid is None:
+                open_res = self._open_app(target)
+                if not open_res.get("ok"):
+                    return open_res
+                try:
+                    st2 = self.bridge.get_state()
+                    for entry in st2.get("running_app_list", []) or []:
+                        if isinstance(entry, dict) and _norm_app_key(str(entry.get("name", ""))) == _norm_app_key(target):
+                            raw_p = entry.get("pid")
+                            if isinstance(raw_p, int) and raw_p > 0:
+                                target_pid = raw_p
+                                break
+                except Exception:
+                    pass
+
+        if act == "list":
+            res = self.bridge.list_menu_items(pid=target_pid, query=query)
+            if not isinstance(res, dict) or not res.get("ok"):
+                return res if isinstance(res, dict) else {"ok": False, "error": "menu_list_failed"}
+            items = res.get("items", []) or []
+            lines = [
+                f"{it['path']} ({it['shortcut']})" if it.get("shortcut") else str(it.get("path", ""))
+                for it in items[:45]
+            ]
+            out = dict(res)
+            out["menu_items_summary"] = "\n".join(lines)
+            return out
+
+        if act == "click":
+            cleaned_path = path.strip()
+            if not cleaned_path:
+                return {"ok": False, "error": "Missing menu item path for app_menu(action='click')"}
+            prev_app = self.ui_cache_app
+            prev_window = self.ui_cache_window_title
+            prev_elements = list(self.ui_cache.values())
+            if not prev_app:
+                try:
+                    pre_st = self.bridge.get_state()
+                    if isinstance(pre_st, dict):
+                        prev_app = str(pre_st.get("frontmost_app", ""))
+                        prev_window = str(pre_st.get("window_title", ""))
+                except Exception:
+                    pass
+
+            res = self.bridge.click_menu_item(path=cleaned_path, pid=target_pid)
+            if not isinstance(res, dict) or not res.get("ok"):
+                return res if isinstance(res, dict) else {"ok": False, "error": "menu_click_failed"}
+
+            post_obs = self._observe_ui_after_action(
+                prev_app,
+                prev_window,
+                prev_elements,
+                settle_sec=0.25,
+                target_pid=res.get("pid") or target_pid,
+            )
+            out = dict(res)
+            out.update(post_obs)
+            return out
+
+        return {"ok": False, "error": f"Unknown app_menu action: {action}"}

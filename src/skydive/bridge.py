@@ -470,14 +470,61 @@ class MacBridge:
         self,
         action: str,
         pid: int | None = None,
+        title: str = "",
     ) -> dict[str, Any]:
         args = ["window", "--action", action]
         if pid is not None:
             args.extend(["--pid", str(int(pid))])
+        if title.strip():
+            args.extend(["--title", title.strip()])
         return self._run_json(args, timeout=10.0)
 
     def get_window_frame(self, pid: int | None = None) -> dict[str, Any]:
         return self.manage_window(action="get_frame", pid=pid)
+
+    def list_windows(self, pid: int | None = None) -> dict[str, Any]:
+        return self.manage_window(action="list", pid=pid)
+
+    def focus_window(self, title: str = "", pid: int | None = None) -> dict[str, Any]:
+        return self.manage_window(action="focus", pid=pid, title=title)
+
+    def set_value(
+        self,
+        x: int,
+        y: int,
+        value: str,
+        pid: int | None = None,
+        role: str = "",
+    ) -> dict[str, Any]:
+        args = ["set-value", "--x", str(int(x)), "--y", str(int(y)), "--value", str(value)]
+        if pid is not None:
+            args.extend(["--pid", str(int(pid))])
+        if role:
+            args.extend(["--role", role])
+        return self._run_json(args, timeout=10.0)
+
+    def list_menu_items(
+        self,
+        pid: int | None = None,
+        query: str = "",
+        max_items: int = 80,
+    ) -> dict[str, Any]:
+        args = ["menu-list", "--max-items", str(int(max_items))]
+        if pid is not None:
+            args.extend(["--pid", str(int(pid))])
+        if query.strip():
+            args.extend(["--query", query.strip()])
+        return self._run_json(args, timeout=12.0)
+
+    def click_menu_item(
+        self,
+        path: str,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        args = ["menu-click", "--path", path]
+        if pid is not None:
+            args.extend(["--pid", str(int(pid))])
+        return self._run_json(args, timeout=12.0)
 
     def record_utterance(
         self,

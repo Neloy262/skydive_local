@@ -1,4 +1,4 @@
-"""Structured macOS tool registry package (17 consolidated tools)."""
+"""Structured macOS tool registry package (18 consolidated tools)."""
 
 from __future__ import annotations
 

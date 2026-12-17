@@ -81,6 +81,7 @@ _HIGH_IMPACT_UI_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\b(delete|trash|erase|remove|send|submit|purchase|buy|pay|checkout|format|uninstall|restart)\b", re.IGNORECASE),
     re.compile(r"\b(shut\s+down|log\s+out|sign\s+out)\b", re.IGNORECASE),
 ]
+_HIGH_IMPACT_MENU_RE = re.compile(r"\b(quit|empty\s+trash|clear\s+history|reset)\b", re.IGNORECASE)
 
 _AFFIRMATIVE_RE = re.compile(
     r"\b(yes|yeah|yep|confirm|confirmed|approve|approved|do it|go ahead|proceed|sure|ok|okay)\b",
@@ -226,6 +227,23 @@ def classify_tool_call(
                         f"Clicking high-impact UI element '{label}' requires confirmation",
                     )
         return SafetyVerdict(RiskLevel.SAFE, "Standard UI click")
+
+    if name == "app_menu":
+        if str(arguments.get("action", "")).strip().lower() == "click":
+            path = str(arguments.get("path", "")).strip()
+            if path:
+                for pattern in _HIGH_IMPACT_UI_PATTERNS:
+                    if pattern.search(path):
+                        return SafetyVerdict(
+                            RiskLevel.CONFIRM,
+                            f"Invoking high-impact menu item '{path}' requires confirmation",
+                        )
+                if _HIGH_IMPACT_MENU_RE.search(path):
+                    return SafetyVerdict(
+                        RiskLevel.CONFIRM,
+                        f"Invoking high-impact menu item '{path}' requires confirmation",
+                    )
+        return SafetyVerdict(RiskLevel.SAFE, "Native app menu bar inspection/action")
 
     return SafetyVerdict(RiskLevel.SAFE, "Standard safe tool")
 

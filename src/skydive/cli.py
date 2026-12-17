@@ -445,14 +445,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs = sub.add_parser("logs", help="Display recent commands and safety verdicts from the local audit log.")
     p_logs.add_argument("--limit", type=int, default=15, help="Number of recent entries to display (default: 15).")
 
-    p_bench = sub.add_parser("benchmark", help="Run the 38-case live macOS VM production benchmark suite (zero simulation).")
+    p_bench = sub.add_parser("benchmark", help="Run the 54-case live macOS VM production benchmark suite (zero simulation).")
     p_bench.add_argument("--llm-model", default=None, help="Override MLX Decision LLM repo to benchmark.")
     p_bench.add_argument("--filter", dest="case_filter", default="", help="Only run cases matching substring in id or category.")
-    p_bench.add_argument("--list", dest="list_cases", action="store_true", help="List all 38 live VM benchmark cases and exit without loading models.")
+    p_bench.add_argument("--list", dest="list_cases", action="store_true", help="List all 54 live VM benchmark cases and exit without loading models.")
     p_bench.add_argument("--json-out", default=None, help="Optional path to save detailed JSON benchmark report.")
     p_bench.add_argument("--ssh-target", default=None, help="Remote macOS VM SSH target (user@host).")
     p_bench.add_argument("--browser", default=None, help="Target browser (default: Safari on remote VM, Helium locally).")
-    p_bench.add_argument("--suite", choices=["full", "phase2", "quick"], default="full", help="Suite size: full (38 tests), phase2 (8 tests), or quick (8 tests).")
+    p_bench.add_argument("--suite", choices=["full", "phase2", "phase3", "honest", "quick"], default="full", help="Suite size: full (54 tests), phase2 (8 tests), phase3 (10 tests), honest (6 tests), or quick (8 tests).")
 
     p_hw = sub.add_parser("hardware-test", help="Alias for `benchmark` (runs the live macOS VM test suite).")
     p_hw.add_argument("--llm-model", default=None, help="Override MLX Decision LLM repo.")
@@ -460,7 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hw.add_argument("--json-out", default=None, help="Optional path to save detailed JSON report.")
     p_hw.add_argument("--ssh-target", default=None, help="Run GUI/OS actions against a remote macOS VM (user@host).")
     p_hw.add_argument("--browser", default=None, help="Target browser (default: Safari on remote VM, Helium locally).")
-    p_hw.add_argument("--suite", choices=["full", "phase2", "quick"], default="full", help="Suite size: full (38 tests), phase2 (8 tests), or quick (8 tests).")
+    p_hw.add_argument("--suite", choices=["full", "phase2", "phase3", "honest", "quick"], default="full", help="Suite size: full (54 tests), phase2 (8 tests), phase3 (10 tests), honest (6 tests), or quick (8 tests).")
 
     return parser
 

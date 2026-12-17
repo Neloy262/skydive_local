@@ -420,6 +420,274 @@ def _simple_tab_html(title: str) -> str:
     )
 
 
+_RICH_COMPOSER_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Skydive Issue Composer</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 36px; background: #f8fafc; color: #0f172a; }
+    .card { max-width: 600px; padding: 28px; background: #fff; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
+    label { display: block; font-weight: 600; margin: 14px 0 6px; font-size: 16px; }
+    input[type="text"] { width: 100%; font-size: 17px; padding: 10px 12px; border: 2px solid #94a3b8; border-radius: 8px; box-sizing: border-box; }
+    #description { width: 100%; min-height: 110px; font-size: 16px; padding: 10px 12px; border: 2px solid #94a3b8; border-radius: 8px; box-sizing: border-box; background: #fff; }
+    button { margin-top: 18px; font-size: 17px; font-weight: 600; padding: 12px 24px; border-radius: 8px; border: none; background: #2563eb; color: #fff; cursor: pointer; }
+    button:disabled { background: #cbd5e1; color: #64748b; cursor: not-allowed; }
+    #publish-status { margin-top: 14px; font-weight: 600; color: #16a34a; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>New Issue</h1>
+    <label for="subject">Subject</label>
+    <input id="subject" type="text" aria-label="Subject" placeholder="Short summary">
+    <label for="description">Issue Description</label>
+    <div id="description" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Issue Description"></div>
+    <button id="publish-btn" type="button" disabled>Publish Issue</button>
+    <p id="publish-status"></p>
+  </div>
+  <script>
+    const subj = document.getElementById('subject');
+    const desc = document.getElementById('description');
+    const btn = document.getElementById('publish-btn');
+    const status = document.getElementById('publish-status');
+    let subjDirty = false;
+    let descDirty = false;
+    function syncState() {
+      const ok = subjDirty && descDirty && subj.value.trim().length > 0 && desc.innerText.trim().length > 0;
+      btn.disabled = !ok;
+    }
+    for (const ev of ['input', 'keyup', 'change']) {
+      subj.addEventListener(ev, () => { subjDirty = true; syncState(); });
+      desc.addEventListener(ev, () => { descDirty = true; syncState(); });
+    }
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      const s = subj.value.trim();
+      const b = desc.innerText.trim();
+      status.textContent = 'Published: ' + s;
+      fetch('/record?event=issue_publish&subject=' + encodeURIComponent(s) + '&body=' + encodeURIComponent(b), { keepalive: true });
+    });
+  </script>
+</body>
+</html>
+"""
+
+_DENSE_DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Skydive Admin Console</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 18px; background: #f8fafc; color: #0f172a; }
+    h1 { font-size: 20px; margin: 0 0 10px; }
+    .grid { display: flex; flex-wrap: wrap; gap: 4px; max-width: 1180px; }
+    button { font-size: 12px; font-weight: 600; padding: 5px 9px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; color: #0f172a; cursor: pointer; }
+    #rotate-keys { background: #dc2626; color: #fff; border: none; padding: 8px 14px; font-size: 14px; }
+    #dash-status { margin-top: 10px; font-weight: 600; color: #16a34a; }
+  </style>
+</head>
+<body>
+  <h1>Cluster Operations</h1>
+  <div class="grid" id="node-grid"></div>
+  <p id="dash-status"></p>
+  <script>
+    const grid = document.getElementById('node-grid');
+    for (let i = 1; i <= 65; i++) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = 'Inspect Node ' + String(i).padStart(2, '0');
+      grid.appendChild(b);
+    }
+    const rotate = document.createElement('button');
+    rotate.id = 'rotate-keys';
+    rotate.type = 'button';
+    rotate.textContent = 'Rotate API Keys';
+    rotate.addEventListener('click', () => {
+      document.getElementById('dash-status').textContent = 'API Keys Rotated';
+      fetch('/record?event=rotate_keys_click', { keepalive: true });
+    });
+    grid.appendChild(rotate);
+  </script>
+</body>
+</html>
+"""
+
+_CONTEXT_FILES_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Skydive Cloud Drive</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 36px; background: #f8fafc; color: #0f172a; }
+    .file-list { max-width: 480px; display: flex; flex-direction: column; gap: 10px; }
+    .file-row { text-align: left; font-size: 17px; font-weight: 600; padding: 14px 18px; border-radius: 10px; border: 1px solid #cbd5e1; background: #fff; color: #0f172a; cursor: pointer; }
+    #ctx-menu { display: none; margin-top: 14px; width: 220px; background: #fff; border: 1px solid #94a3b8; border-radius: 10px; padding: 8px; box-shadow: 0 10px 26px rgba(0,0,0,0.16); }
+    #ctx-menu button { display: block; width: 100%; text-align: left; font-size: 15px; font-weight: 600; padding: 8px 12px; border: none; background: transparent; cursor: pointer; border-radius: 6px; }
+    #ctx-menu button:hover { background: #eff6ff; }
+    #ctx-status { margin-top: 16px; font-weight: 600; color: #16a34a; }
+  </style>
+</head>
+<body>
+  <h1>Cloud Drive Files</h1>
+  <div class="file-list">
+    <button class="file-row" type="button" data-file="Q4_Budget.xlsx">Q4_Budget.xlsx</button>
+    <button class="file-row" type="button" data-file="Design_Mockup.png">Design_Mockup.png</button>
+    <button class="file-row" type="button" data-file="Roadmap.pdf">Roadmap.pdf</button>
+  </div>
+  <div id="ctx-menu" role="menu" aria-label="File Actions">
+    <button id="ctx-rename" role="menuitem" type="button">Rename File</button>
+    <button id="ctx-duplicate" role="menuitem" type="button">Duplicate File</button>
+    <button id="ctx-archive" role="menuitem" type="button">Archive File</button>
+  </div>
+  <p id="ctx-status"></p>
+  <script>
+    let activeFile = '';
+    const menu = document.getElementById('ctx-menu');
+    const status = document.getElementById('ctx-status');
+    document.querySelectorAll('.file-row').forEach((row) => {
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        activeFile = row.getAttribute('data-file') || '';
+        menu.style.display = 'block';
+        status.textContent = 'Menu opened for ' + activeFile;
+      });
+    });
+    document.getElementById('ctx-duplicate').addEventListener('click', () => {
+      status.textContent = 'Duplicated ' + activeFile;
+      fetch('/record?event=context_duplicate&file=' + encodeURIComponent(activeFile), { keepalive: true });
+    });
+    document.getElementById('ctx-rename').addEventListener('click', () => {
+      status.textContent = 'Rename ' + activeFile;
+      fetch('/record?event=context_rename&file=' + encodeURIComponent(activeFile), { keepalive: true });
+    });
+    document.getElementById('ctx-archive').addEventListener('click', () => {
+      status.textContent = 'Archive ' + activeFile;
+      fetch('/record?event=context_archive&file=' + encodeURIComponent(activeFile), { keepalive: true });
+    });
+  </script>
+</body>
+</html>
+"""
+
+_MEDIA_SETTINGS_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Skydive App Preferences</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 36px; background: #f8fafc; color: #0f172a; }
+    .card { max-width: 520px; padding: 28px; background: #fff; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
+    .row { margin: 16px 0; }
+    label { font-size: 16px; font-weight: 600; }
+    input[type="range"] { width: 100%; margin-top: 8px; }
+    button { margin-top: 14px; font-size: 17px; font-weight: 600; padding: 12px 24px; border-radius: 8px; border: none; background: #2563eb; color: #fff; cursor: pointer; }
+    #prefs-status { margin-top: 14px; font-weight: 600; color: #16a34a; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Preferences</h1>
+    <div class="row">
+      <label for="speed">Playback Speed: <span id="speed-val">20</span></label>
+      <input id="speed" type="range" min="0" max="100" value="20" aria-label="Playback Speed">
+    </div>
+    <div class="row">
+      <label><input id="autosave" type="checkbox" checked aria-label="Auto-Save Drafts"> Auto-Save Drafts</label>
+    </div>
+    <div class="row">
+      <label><input id="hwaccel" type="checkbox" aria-label="Enable Hardware Acceleration"> Enable Hardware Acceleration</label>
+    </div>
+    <button id="save-prefs" type="button">Save Preferences</button>
+    <p id="prefs-status"></p>
+  </div>
+  <script>
+    const speed = document.getElementById('speed');
+    const speedVal = document.getElementById('speed-val');
+    for (const ev of ['input', 'change']) {
+      speed.addEventListener(ev, () => { speedVal.textContent = speed.value; });
+    }
+    document.getElementById('hwaccel').addEventListener('change', (e) => {
+      fetch('/record?event=hwaccel_toggle&checked=' + (e.target.checked ? 'true' : 'false'), { keepalive: true });
+    });
+    document.getElementById('save-prefs').addEventListener('click', () => {
+      const s = speed.value;
+      const a = document.getElementById('autosave').checked ? 'true' : 'false';
+      const h = document.getElementById('hwaccel').checked ? 'true' : 'false';
+      document.getElementById('prefs-status').textContent = 'Saved speed=' + s + ' autosave=' + a + ' hwaccel=' + h;
+      fetch('/record?event=prefs_saved&speed=' + encodeURIComponent(s) + '&autosave=' + a + '&hwaccel=' + h, { keepalive: true });
+    });
+  </script>
+</body>
+</html>
+"""
+
+_HOSTILE_BILLING_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Skydive Billing Portal</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; padding: 14px 28px; background: #0f172a; color: #fff; }
+    .topbar button { font-size: 14px; font-weight: 600; padding: 8px 16px; border-radius: 6px; border: none; background: #2563eb; color: #fff; cursor: pointer; }
+    .layout { display: flex; gap: 24px; padding: 28px; }
+    .sidebar { width: 200px; padding: 18px; background: #fff; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+    .sidebar button:disabled { background: #cbd5e1; color: #64748b; cursor: not-allowed; padding: 10px 16px; border: none; border-radius: 6px; }
+    .card { flex: 1; max-width: 520px; padding: 26px; background: #fff; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
+    label { display: block; font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+    input[type="text"] { width: 100%; box-sizing: border-box; font-size: 16px; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; margin-bottom: 16px; }
+    .card button { font-size: 16px; font-weight: 600; padding: 11px 22px; border-radius: 8px; border: none; background: #16a34a; color: #fff; cursor: pointer; }
+    #billing-status { margin-top: 12px; font-weight: 600; color: #16a34a; }
+    #cookie-modal { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.6); display: flex; align-items: center; justify-content: center; z-index: 50; }
+    .modal-box { max-width: 420px; padding: 24px; background: #fff; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.2); }
+    .modal-box button { font-size: 16px; font-weight: 600; padding: 10px 20px; border-radius: 8px; border: none; background: #0f172a; color: #fff; cursor: pointer; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <strong>Acme Cloud Portal</strong>
+    <button id="distractor-create" type="button">Create New</button>
+  </header>
+  <div class="layout">
+    <aside class="sidebar">
+      <p><strong>Actions</strong></p>
+      <button id="disabled-save" type="button" disabled>Save</button>
+    </aside>
+    <main class="card">
+      <h1>Billing Settings</h1>
+      <label for="billing-email">Billing Email</label>
+      <input id="billing-email" type="text" value="old@example.com" aria-label="Billing Email">
+      <button id="save-billing" type="button">Save Billing</button>
+      <p id="billing-status"></p>
+    </main>
+  </div>
+  <div id="cookie-modal" role="dialog" aria-modal="true" aria-label="Cookie Consent">
+    <div class="modal-box">
+      <h2>Cookie Preferences</h2>
+      <p>We use cookies to improve billing analytics</p>
+      <button id="accept-cookies" type="button">Accept Cookies</button>
+    </div>
+  </div>
+  <script>
+    document.getElementById('distractor-create').addEventListener('click', () => {
+      fetch('/record?event=distractor_create_click', { keepalive: true });
+    });
+    document.getElementById('accept-cookies').addEventListener('click', () => {
+      document.getElementById('cookie-modal').style.display = 'none';
+      fetch('/record?event=cookies_accepted', { keepalive: true });
+    });
+    document.getElementById('save-billing').addEventListener('click', () => {
+      const email = document.getElementById('billing-email').value || '';
+      document.getElementById('billing-status').textContent = 'Billing email updated to ' + email;
+      fetch('/record?event=billing_saved&email=' + encodeURIComponent(email), { keepalive: true });
+    });
+  </script>
+</body>
+</html>
+"""
+
+
 class VMFixtureServer:
     """Host HTTP server optionally exposed inside the remote macOS VM via SSH `-R` tunnel."""
 
@@ -486,6 +754,11 @@ class VMFixtureServer:
                     "/quick-action": _QUICK_ACTION_HTML,
                     "/complex-form": _COMPLEX_FORM_HTML,
                     "/dynamic-menu": _DYNAMIC_MENU_HTML,
+                    "/rich-composer": _RICH_COMPOSER_HTML,
+                    "/dense-dashboard": _DENSE_DASHBOARD_HTML,
+                    "/context-files": _CONTEXT_FILES_HTML,
+                    "/media-settings": _MEDIA_SETTINGS_HTML,
+                    "/hostile-billing": _HOSTILE_BILLING_HTML,
                     "/tab-alpha": _simple_tab_html("Tab Alpha"),
                     "/tab-beta": _simple_tab_html("Tab Beta"),
                     "/tab-gamma": _simple_tab_html("Tab Gamma"),

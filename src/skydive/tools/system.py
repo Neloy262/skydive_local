@@ -88,7 +88,14 @@ class SystemToolsMixin:
             else:
                 expr = "not dark mode"
             script = f'tell application "System Events" to tell appearance preferences to set dark mode to {expr}'
-            proc = self._run_cmd(["/usr/bin/osascript", "-e", script], timeout=5.0)
+            try:
+                proc = self._run_cmd(["/usr/bin/osascript", "-e", script], timeout=3.0)
+            except subprocess.TimeoutExpired:
+                return {
+                    "ok": False,
+                    "action": act,
+                    "error": "System Events AppleScript timed out (macOS Automation permission required)",
+                }
             return {"ok": proc.returncode == 0, "action": act, "error": proc.stderr.strip()}
 
         if act == "get_clipboard":

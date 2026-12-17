@@ -124,6 +124,164 @@ func cmdClick(_ args: [String]) {
     ])
 }
 
+// MARK: - Subcommand: set-value
+
+func cmdSetValue(_ args: [String]) {
+    let parsed = parseArgs(args)
+    guard let xStr = parsed.options["x"], let yStr = parsed.options["y"],
+          let x = Int(xStr), let y = Int(yStr),
+          let rawValue = parsed.options["value"] else {
+        printJSON(["ok": false, "error": "missing_x_y_or_value"])
+        return
+    }
+    guard AXIsProcessTrusted() else {
+        printJSON(["ok": false, "error": "accessibility_denied: enable Accessibility for your terminal app in System Settings -> Privacy & Security -> Accessibility"])
+        return
+    }
+
+    let desiredRole = parsed.options["role"] ?? ""
+    let targetPid: pid_t
+    if let pidStr = parsed.options["pid"], let p = pid_t(pidStr), p > 0 {
+        targetPid = p
+    } else {
+        targetPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    }
+    guard targetPid > 0 else {
+        printJSON(["ok": false, "error": "no_target_application"])
+        return
+    }
+
+    activateTargetApp(targetPid)
+
+    let appElem = AXUIElementCreateApplication(targetPid)
+    AXUIElementSetMessagingTimeout(appElem, 0.35)
+    enableAppAccessibility(appElem)
+
+    var hitRef: AXUIElement? = nil
+    guard AXUIElementCopyElementAtPosition(appElem, Float(x), Float(y), &hitRef) == .success,
+          let hit = hitRef else {
+        printJSON(["ok": false, "error": "element_not_found_at_position"])
+        return
+    }
+
+    let settableRoles: Set<String> = ["AXSlider", "AXIncrementor", "AXTextField", "AXTextArea", "AXComboBox"]
+    var matchedNode: AXUIElement? = nil
+    var matchedRole = ""
+    var curr: AXUIElement? = hit
+    for _ in 0..<6 {
+        guard let node = curr else { break }
+        let r = axStringAttr(node, kAXRoleAttribute)
+        if (!desiredRole.isEmpty && r == desiredRole) || (desiredRole.isEmpty && settableRoles.contains(r)) {
+            matchedNode = node
+            matchedRole = r
+            break
+        }
+        if let parentRef = axCopyAttr(node, kAXParentAttribute),
+           CFGetTypeID(parentRef) == AXUIElementGetTypeID() {
+            curr = (parentRef as! AXUIElement)
+        } else {
+            curr = nil
+        }
+    }
+
+    guard let targetNode = matchedNode else {
+        printJSON(["ok": false, "error": "settable_element_not_found"])
+        return
+    }
+
+    if matchedRole == "AXSlider" {
+        let minVal = axDoubleAttr(targetNode, kAXMinValueAttribute) ?? 0.0
+        let maxVal = axDoubleAttr(targetNode, kAXMaxValueAttribute) ?? 100.0
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        var numericTarget: Double? = nil
+        if trimmed.hasSuffix("%"), let pct = Double(trimmed.dropLast().trimmingCharacters(in: .whitespaces)) {
+            numericTarget = minVal + (pct / 100.0) * (maxVal - minVal)
+        } else {
+            numericTarget = Double(trimmed)
+        }
+        guard let parsedNum = numericTarget else {
+            printJSON(["ok": false, "error": "invalid_slider_value: \(rawValue)"])
+            return
+        }
+        let clamped = max(minVal, min(maxVal, parsedNum))
+        let inWeb = isInsideWebArea(targetNode)
+        let frac = (maxVal > minVal) ? max(0.0, min(1.0, (clamped - minVal) / (maxVal - minVal))) : 0.0
+
+        func clickSliderTrack() -> Bool {
+            guard let pos = axPointAttr(targetNode, kAXPositionAttribute),
+                  let sz = axSizeAttr(targetNode, kAXSizeAttribute),
+                  sz.width >= 16 else {
+                return false
+            }
+            let pad: CGFloat = 8.0
+            let usableW = max(1.0, sz.width - pad * 2.0)
+            let trackX = pos.x + pad + CGFloat(frac) * usableW
+            let trackY = pos.y + sz.height / 2.0
+            let pt = CGPoint(x: trackX, y: trackY)
+            if let moveEv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                moveEv.post(tap: .cghidEventTap)
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if let downEv = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left) {
+                downEv.post(tap: .cghidEventTap)
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+            if let upEv = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                upEv.post(tap: .cghidEventTap)
+            }
+            return true
+        }
+
+        if inWeb && clickSliderTrack() {
+            printJSON([
+                "ok": true,
+                "role": matchedRole,
+                "value": clamped,
+                "min": minVal,
+                "max": maxVal,
+                "method": "cgevent_slider_track"
+            ])
+            return
+        }
+
+        let err = AXUIElementSetAttributeValue(targetNode, kAXValueAttribute as CFString, NSNumber(value: clamped))
+        if err == .success {
+            printJSON([
+                "ok": true,
+                "role": matchedRole,
+                "value": clamped,
+                "min": minVal,
+                "max": maxVal,
+                "method": "ax_set_value"
+            ])
+        } else if clickSliderTrack() {
+            printJSON([
+                "ok": true,
+                "role": matchedRole,
+                "value": clamped,
+                "min": minVal,
+                "max": maxVal,
+                "method": "cgevent_slider_track"
+            ])
+        } else {
+            printJSON(["ok": false, "error": "ax_set_value_failed: \(err.rawValue)"])
+        }
+        return
+    }
+
+    let err = AXUIElementSetAttributeValue(targetNode, kAXValueAttribute as CFString, rawValue as CFTypeRef)
+    if err == .success {
+        printJSON([
+            "ok": true,
+            "role": matchedRole,
+            "value": rawValue,
+            "method": "ax_set_value"
+        ])
+    } else {
+        printJSON(["ok": false, "error": "ax_set_value_failed: \(err.rawValue)"])
+    }
+}
+
 // MARK: - Subcommand: type
 
 private func postCGEventText(_ text: String, evSrc: CGEventSource?) {
@@ -131,7 +289,7 @@ private func postCGEventText(_ text: String, evSrc: CGEventSource?) {
     for (lineIdx, segment) in lines.enumerated() {
         if !segment.isEmpty {
             let utf16Units = Array(segment.utf16)
-            let chunkSize = 8
+            let chunkSize = 1
             var offset = 0
             while offset < utf16Units.count {
                 let end = min(offset + chunkSize, utf16Units.count)
@@ -178,7 +336,7 @@ private func pasteTextWithRestore(_ text: String, evSrc: CGEventSource?) -> Bool
         upEv.flags = .maskCommand
         upEv.post(tap: .cghidEventTap)
     }
-    Thread.sleep(forTimeInterval: 0.06)
+    Thread.sleep(forTimeInterval: 0.08)
     pb.clearContents()
     if let prev = prevText {
         pb.setString(prev, forType: .string)
@@ -245,7 +403,7 @@ func cmdType(_ args: [String]) {
     var methodUsed = "cgevent"
 
     if !text.isEmpty {
-        if requestedMethod == "paste" || (requestedMethod == "auto" && inWebArea && (text.count > 120 || text.contains("\n"))) {
+        if requestedMethod == "paste" || (requestedMethod == "auto" && inWebArea) {
             if pasteTextWithRestore(text, evSrc: evSrc) {
                 methodUsed = "paste"
             } else {
@@ -266,7 +424,6 @@ func cmdType(_ args: [String]) {
                 methodUsed = "cgevent"
             }
         } else {
-            // Inside AXWebArea for short single-line input (e.g. React/Vue/ProseMirror), CGEvent fires genuine DOM input events.
             postCGEventText(text, evSrc: evSrc)
             methodUsed = "cgevent"
         }

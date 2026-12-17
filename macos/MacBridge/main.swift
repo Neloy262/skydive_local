@@ -34,6 +34,15 @@ func dispatchSubcommand(_ subcommand: String, _ restArgs: [String]) -> Bool {
     case "window":
         cmdWindow(restArgs)
         return true
+    case "set-value":
+        cmdSetValue(restArgs)
+        return true
+    case "menu-list":
+        cmdMenuList(restArgs)
+        return true
+    case "menu-click":
+        cmdMenuClick(restArgs)
+        return true
     default:
         return false
     }
@@ -78,7 +87,7 @@ func cmdDaemon() {
 
 let cliArgs = Array(CommandLine.arguments.dropFirst())
 guard let subcommand = cliArgs.first else {
-    fputs("Usage: mac_bridge <permissions|check-abort|state|ui-tree|click|type|hotkey|record|ocr-screen|scroll|window|hud|daemon> [options]\n", stderr)
+    fputs("Usage: mac_bridge <permissions|check-abort|state|ui-tree|click|type|hotkey|set-value|record|ocr-screen|scroll|window|menu-list|menu-click|hud|daemon> [options]\n", stderr)
     exit(1)
 }
 let restArgs = Array(cliArgs.dropFirst())

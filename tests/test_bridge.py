@@ -152,6 +152,11 @@ def test_vm_fixture_server_routes_and_recording(tmp_path):
             ("/quick-action", "Approve Build"),
             ("/complex-form", "Submit Order"),
             ("/dynamic-menu", "Export CSV"),
+            ("/rich-composer", "Publish Issue"),
+            ("/dense-dashboard", "Rotate API Keys"),
+            ("/context-files", "Q4_Budget.xlsx"),
+            ("/media-settings", "Playback Speed"),
+            ("/hostile-billing", "Save Billing"),
             ("/tab-alpha", "Tab Alpha"),
             ("/tab-beta", "Tab Beta"),
             ("/tab-gamma", "Tab Gamma"),
@@ -173,10 +178,14 @@ def test_benchmark_suite_has_38_live_vm_cases_and_no_simulation():
 
     assert not hasattr(bench, "SimulatedMacEnv")
     full_cases = bench.get_benchmark_cases(suite="full")
-    assert len(full_cases) == 38
-    assert len({c.id for c in full_cases}) == 38
+    assert len(full_cases) == 54
+    assert len({c.id for c in full_cases}) == 54
     phase2_cases = bench.get_benchmark_cases(suite="phase2")
     assert len(phase2_cases) == 8
+    phase3_cases = bench.get_benchmark_cases(suite="phase3")
+    assert len(phase3_cases) == 10
+    honest_cases = bench.get_benchmark_cases(suite="honest")
+    assert len(honest_cases) == 6
     quick_cases = bench.get_benchmark_cases(suite="quick")
     assert len(quick_cases) == 8
 
@@ -230,5 +239,19 @@ def test_bridge_ui_tree_accepts_query_option():
         tree = bridge.get_ui_tree(max_elements=10, query="nonexistent_skydive_probe_xyz")
         assert isinstance(tree["ok"], bool)
         assert isinstance(tree["elements"], list)
+    finally:
+        bridge.close()
+
+
+def test_bridge_list_windows_and_menu_items_live():
+    bridge = _make_bridge()
+    try:
+        wins = bridge.list_windows()
+        assert wins["ok"] is True
+        assert isinstance(wins["windows"], list)
+
+        menu = bridge.list_menu_items(max_items=20)
+        assert isinstance(menu["ok"], bool)
+        assert isinstance(menu["items"], list)
     finally:
         bridge.close()

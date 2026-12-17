@@ -112,6 +112,136 @@ func cmdOCRScreen(_ args: [String]) {
 
 // MARK: - Subcommand: window
 
+private func targetAppsForWindowAction(pidOpt: String?) -> [NSRunningApplication] {
+    if let pidStr = pidOpt, let p = pid_t(pidStr), p > 0,
+       let app = NSRunningApplication(processIdentifier: p) {
+        return [app]
+    }
+    return NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+}
+
+private func isFinderDesktopBackdrop(app: NSRunningApplication, win: AXUIElement, title: String, pos: CGPoint, sz: CGSize) -> Bool {
+    guard (app.bundleIdentifier ?? "").lowercased() == "com.apple.finder" else {
+        return false
+    }
+    if !title.isEmpty {
+        return false
+    }
+    let role = axStringAttr(win, kAXRoleAttribute)
+    let subrole = axStringAttr(win, kAXSubroleAttribute)
+    if role == "AXScrollArea" || subrole == "AXDesktop" {
+        return true
+    }
+    return pos.x <= 1 && pos.y <= 1 && sz.width >= 600 && sz.height >= 500
+}
+
+private func cmdWindowList(pidOpt: String?) {
+    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    var windowsOut: [[String: Any]] = []
+
+    for app in targetAppsForWindowAction(pidOpt: pidOpt) {
+        let pid = app.processIdentifier
+        let appName = app.localizedName ?? ""
+        let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.2)
+        guard let axWins = axCopyAttr(appElem, kAXWindowsAttribute) as? [AXUIElement] else {
+            continue
+        }
+        let focusedWin = primaryWindow(for: pid)
+        for win in axWins {
+            let title = axStringAttr(win, kAXTitleAttribute)
+            let isMin = axBoolAttr(win, kAXMinimizedAttribute) ?? false
+            let pos = axPointAttr(win, kAXPositionAttribute) ?? CGPoint.zero
+            let sz = axSizeAttr(win, kAXSizeAttribute) ?? CGSize.zero
+            if title.isEmpty && sz.width < 10 && sz.height < 10 {
+                continue
+            }
+            if isFinderDesktopBackdrop(app: app, win: win, title: title, pos: pos, sz: sz) {
+                continue
+            }
+            let isFocused = (pid == frontPid) && (focusedWin != nil) && CFEqual(focusedWin!, win)
+            windowsOut.append([
+                "app": appName,
+                "pid": Int(pid),
+                "title": title,
+                "minimized": isMin,
+                "focused": isFocused,
+                "x": Int(pos.x),
+                "y": Int(pos.y),
+                "w": Int(sz.width),
+                "h": Int(sz.height)
+            ])
+        }
+    }
+
+    printJSON([
+        "ok": true,
+        "action": "list",
+        "windows": windowsOut,
+        "count": windowsOut.count
+    ])
+}
+
+private func cmdWindowFocus(pidOpt: String?, titleOpt: String?) {
+    let wantTitle = (titleOpt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var matchedApp: NSRunningApplication? = nil
+    var matchedWin: AXUIElement? = nil
+    var matchedTitle = ""
+
+    for app in targetAppsForWindowAction(pidOpt: pidOpt) {
+        let pid = app.processIdentifier
+        let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.25)
+        guard let axWins = axCopyAttr(appElem, kAXWindowsAttribute) as? [AXUIElement] else {
+            continue
+        }
+        for win in axWins {
+            let title = axStringAttr(win, kAXTitleAttribute)
+            let pos = axPointAttr(win, kAXPositionAttribute) ?? CGPoint.zero
+            let sz = axSizeAttr(win, kAXSizeAttribute) ?? CGSize.zero
+            if title.isEmpty && sz.width < 10 && sz.height < 10 {
+                continue
+            }
+            if isFinderDesktopBackdrop(app: app, win: win, title: title, pos: pos, sz: sz) {
+                continue
+            }
+            if wantTitle.isEmpty || title.lowercased().contains(wantTitle) {
+                matchedApp = app
+                matchedWin = win
+                matchedTitle = title
+                break
+            }
+        }
+        if matchedWin != nil {
+            break
+        }
+    }
+
+    guard let app = matchedApp, let win = matchedWin else {
+        printJSON(["ok": false, "error": "window_not_found"])
+        return
+    }
+
+    let ownerPid = app.processIdentifier
+    let wasMinimized = axBoolAttr(win, kAXMinimizedAttribute) ?? false
+    if wasMinimized {
+        AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        Thread.sleep(forTimeInterval: 0.08)
+    }
+    AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+    AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+    activateTargetApp(ownerPid)
+
+    printJSON([
+        "ok": true,
+        "action": "focus",
+        "app": app.localizedName ?? "",
+        "pid": Int(ownerPid),
+        "title": matchedTitle,
+        "unminimized": wasMinimized
+    ])
+}
+
 func cmdWindow(_ args: [String]) {
     let parsed = parseArgs(args)
     let action = (parsed.options["action"] ?? "").lowercased()
@@ -121,6 +251,15 @@ func cmdWindow(_ args: [String]) {
     }
     guard AXIsProcessTrusted() else {
         printJSON(["ok": false, "error": "accessibility_denied: enable Accessibility for your terminal app in System Settings -> Privacy & Security -> Accessibility"])
+        return
+    }
+
+    if action == "list" || action == "list_windows" {
+        cmdWindowList(pidOpt: parsed.options["pid"])
+        return
+    }
+    if action == "focus" || action == "focus_window" {
+        cmdWindowFocus(pidOpt: parsed.options["pid"], titleOpt: parsed.options["title"])
         return
     }
 

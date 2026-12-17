@@ -28,9 +28,10 @@ _TOOL_POSITIONAL_ARGS: dict[str, tuple[str, ...]] = {
     "inspect_screen_ocr": (),
     "scroll_view": ("direction", "amount"),
     "browser_control": ("action", "browser"),
-    "window_control": ("action", "app_name"),
-    "click_ui_element": ("element_id", "double_click", "text", "press_enter"),
+    "window_control": ("action", "app_name", "window_title"),
+    "click_ui_element": ("target_label", "element_id", "double_click", "text", "press_enter"),
     "keyboard_input": ("text", "hotkey", "press_enter"),
+    "app_menu": ("action", "path", "app_name", "query"),
     "run_applescript": ("script",),
     "run_shell": ("command",),
 }

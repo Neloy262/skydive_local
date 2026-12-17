@@ -225,10 +225,16 @@ class BrowserToolsMixin:
         return res
 
     def _web_search(self, query: str, engine: str = "google", browser: str = "") -> dict[str, Any]:
-        template = _SEARCH_ENGINES.get(engine.lower().strip(), _SEARCH_ENGINES["google"])
+        eng = (engine or "google").lower().strip() or "google"
+        template = _SEARCH_ENGINES.get(eng)
+        if template is None:
+            return {
+                "ok": False,
+                "error": f"Unknown search engine '{engine}'. Valid engines: {', '.join(sorted(_SEARCH_ENGINES))}.",
+            }
         url = template.format(q=quote_plus(query.strip()))
         res = self._open_url(url, browser=browser)
-        res["engine"] = engine.lower().strip()
+        res["engine"] = eng
         res["query"] = query
         return res
 

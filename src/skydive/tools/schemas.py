@@ -1,4 +1,4 @@
-"""OpenAI function-calling schemas for Skydive's 17 macOS tools."""
+"""OpenAI function-calling schemas for Skydive's 18 macOS tools."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from typing import Any
 
 
 def get_tool_schemas() -> list[dict[str, Any]]:
-    """Return OpenAI function-calling schemas for all 17 macOS tools."""
+    """Return OpenAI function-calling schemas for all 18 macOS tools."""
     return [
         {
             "type": "function",
@@ -208,15 +208,17 @@ def get_tool_schemas() -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "click_ui_element",
-                "description": "Click a UI element by its label and bracketed [id], optionally typing text and pressing Enter.",
+                "description": "Click a UI element by its label and bracketed [id], optionally right-clicking, typing text, setting a slider value, or pressing Enter.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "target_label": {"type": "string", "description": "Exact label of the element you want to click (or role/description if unlabeled, e.g. '7', 'Multiply', 'Save Config', 'Search box')."},
                         "element_id": {"type": "integer", "description": "Numeric [id] matching target_label."},
                         "double_click": {"type": "boolean", "description": "Double-click if true."},
+                        "right_click": {"type": "boolean", "description": "Right-click (context menu) if true."},
                         "text": {"type": "string", "description": "Optional text to type after clicking."},
                         "press_enter": {"type": "boolean", "description": "Press Return after clicking/typing."},
+                        "slider_value": {"type": "string", "description": "Optional target value or percentage (e.g. '75' or '50%') when target is an AXSlider."},
                     },
                     "required": ["target_label", "element_id"],
                 },
@@ -301,13 +303,15 @@ def get_tool_schemas() -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "window_control",
-                "description": "Tile, resize, center, minimize, maximize, or fullscreen the active or specified app window.",
+                "description": "List, focus/unminimize, tile, resize, center, minimize, maximize, or fullscreen app windows.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
                             "enum": [
+                                "list_windows",
+                                "focus_window",
                                 "left_half",
                                 "right_half",
                                 "top_half",
@@ -318,11 +322,45 @@ def get_tool_schemas() -> list[dict[str, Any]]:
                                 "fullscreen",
                                 "restore",
                             ],
-                            "description": "Window layout action.",
+                            "description": "Window layout or focus action. focus_window brings a matching window to front and unminimizes it.",
                         },
                         "app_name": {
                             "type": "string",
-                            "description": "Optional app name to focus before tiling.",
+                            "description": "Optional app name to filter or focus.",
+                        },
+                        "window_title": {
+                            "type": "string",
+                            "description": "Optional window title substring for focus_window.",
+                        },
+                    },
+                    "required": ["action"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "app_menu",
+                "description": "List or invoke native macOS app menu bar commands (e.g. 'File > Export as PDF...', 'View > Show Sidebar') directly without guessing shortcuts.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list", "click"],
+                            "description": "Menu bar action.",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Menu path for click (e.g. 'File > Export as PDF...' or item title).",
+                        },
+                        "app_name": {
+                            "type": "string",
+                            "description": "Optional app name (defaults to frontmost app).",
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Optional keyword filter when listing menu items.",
                         },
                     },
                     "required": ["action"],

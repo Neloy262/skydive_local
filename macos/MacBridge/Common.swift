@@ -32,7 +32,8 @@ let keyCodeMap: [String: CGKeyCode] = [
 let interestingRoles: Set<String> = [
     "AXButton", "AXTextField", "AXTextArea", "AXSearchField", "AXCheckBox",
     "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXTab",
-    "AXLink", "AXComboBox", "AXSlider", "AXDisclosureTriangle", "AXStaticText"
+    "AXLink", "AXComboBox", "AXSlider", "AXDisclosureTriangle", "AXStaticText",
+    "AXRow", "AXCell", "AXIncrementor", "AXColorWell", "AXDateField", "AXMenuBarItem"
 ]
 
 let inputRoles: Set<String> = [
@@ -173,6 +174,119 @@ func axStringAttr(_ element: AXUIElement, _ attr: String) -> String {
         return n.stringValue
     }
     return ""
+}
+
+func axBoolAttr(_ element: AXUIElement, _ attr: String) -> Bool? {
+    guard let val = axCopyAttr(element, attr) else { return nil }
+    if CFGetTypeID(val) == CFBooleanGetTypeID() {
+        return CFBooleanGetValue((val as! CFBoolean))
+    }
+    if let n = val as? NSNumber {
+        return n.boolValue
+    }
+    return nil
+}
+
+func axDoubleAttr(_ element: AXUIElement, _ attr: String) -> Double? {
+    guard let val = axCopyAttr(element, attr) else { return nil }
+    if let n = val as? NSNumber {
+        return n.doubleValue
+    }
+    return nil
+}
+
+func axActions(_ element: AXUIElement) -> [String] {
+    var arr: CFArray?
+    guard AXUIElementCopyActionNames(element, &arr) == .success,
+          let list = arr as? [String] else {
+        return []
+    }
+    return list
+}
+
+func isWindowChromeTrafficLight(_ element: AXUIElement, role: String) -> Bool {
+    guard role == "AXButton" else { return false }
+    let subrole = axStringAttr(element, kAXSubroleAttribute)
+    return subrole == "AXCloseButton"
+        || subrole == "AXMinimizeButton"
+        || subrole == "AXZoomButton"
+        || subrole == "AXFullScreenButton"
+}
+
+func trafficLightLabel(_ subrole: String) -> String {
+    switch subrole {
+    case "AXCloseButton": return "Close Window"
+    case "AXMinimizeButton": return "Minimize Window"
+    case "AXZoomButton", "AXFullScreenButton": return "Zoom Window"
+    default: return subrole
+    }
+}
+
+struct AXVisitedSet {
+    private var buckets: [CFHashCode: [AXUIElement]] = [:]
+
+    mutating func insert(_ element: AXUIElement) -> Bool {
+        let h = CFHash(element)
+        if let existing = buckets[h] {
+            for item in existing {
+                if CFEqual(item, element) {
+                    return false
+                }
+            }
+            buckets[h]?.append(element)
+        } else {
+            buckets[h] = [element]
+        }
+        return true
+    }
+
+    func contains(_ element: AXUIElement) -> Bool {
+        let h = CFHash(element)
+        guard let existing = buckets[h] else { return false }
+        return existing.contains { CFEqual($0, element) }
+    }
+}
+
+func collectActiveOverlayRoots(appElem: AXUIElement, windowElem: AXUIElement) -> [AXUIElement] {
+    var overlays: [AXUIElement] = []
+    var seen = AXVisitedSet()
+
+    func appendIfOverlay(_ el: AXUIElement) {
+        if CFEqual(el, windowElem) { return }
+        if seen.insert(el) {
+            overlays.append(el)
+        }
+    }
+
+    if let sheets = axCopyAttr(windowElem, "AXSheets") as? [AXUIElement] {
+        for s in sheets {
+            appendIfOverlay(s)
+        }
+    }
+
+    let overlayRoles: Set<String> = ["AXSheet", "AXPopover", "AXDialog", "AXMenu"]
+    if let children = axCopyAttr(windowElem, kAXChildrenAttribute) as? [AXUIElement] {
+        for child in children {
+            let role = axStringAttr(child, kAXRoleAttribute)
+            let subrole = axStringAttr(child, kAXSubroleAttribute)
+            if overlayRoles.contains(role) || subrole == "AXDialog" || subrole == "AXSystemDialog" {
+                appendIfOverlay(child)
+            }
+        }
+    }
+
+    if let appWindows = axCopyAttr(appElem, kAXWindowsAttribute) as? [AXUIElement] {
+        for win in appWindows {
+            if CFEqual(win, windowElem) { continue }
+            let role = axStringAttr(win, kAXRoleAttribute)
+            let subrole = axStringAttr(win, kAXSubroleAttribute)
+            if overlayRoles.contains(role) || subrole == "AXDialog" || subrole == "AXSystemDialog" || subrole == "AXFloatingWindow" {
+                appendIfOverlay(win)
+            }
+        }
+    }
+
+    return overlays
 }
 
 func axURLAttr(_ element: AXUIElement) -> String {
@@ -351,7 +465,7 @@ func extractRichLabel(_ element: AXUIElement, role: String) -> String {
     let help = cleanText(axStringAttr(element, kAXHelpAttribute), maxLen: 120)
     if !help.isEmpty { return help }
 
-    if role == "AXLink" || role == "AXButton" || role == "AXMenuItem" || role == "AXTab" {
+    if role == "AXLink" || role == "AXButton" || role == "AXMenuItem" || role == "AXTab" || role == "AXRow" || role == "AXCell" {
         return extractDescendantText(element)
     }
     return ""
@@ -453,4 +567,27 @@ func getSelectedText(for pid: pid_t) -> String {
     let focusedElem = focusedRef as! AXUIElement
     let raw = axStringAttr(focusedElem, kAXSelectedTextAttribute)
     return cleanText(raw, maxLen: 500)
+}
+
+func getFocusedElementSummary(for pid: pid_t) -> [String: Any]? {
+    guard AXIsProcessTrusted(), pid > 0 else { return nil }
+    let appElem = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(appElem, 0.2)
+    guard let focusedRef = axCopyAttr(appElem, kAXFocusedUIElementAttribute),
+          CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
+        return nil
+    }
+    let focusedElem = focusedRef as! AXUIElement
+    let role = axStringAttr(focusedElem, kAXRoleAttribute)
+    guard !role.isEmpty else { return nil }
+    let label = extractRichLabel(focusedElem, role: role)
+    let value = cleanText(axStringAttr(focusedElem, kAXValueAttribute), maxLen: 120)
+    guard inputRoles.contains(role) || !label.isEmpty || !value.isEmpty else {
+        return nil
+    }
+    return [
+        "role": role,
+        "label": label,
+        "value": value
+    ]
 }

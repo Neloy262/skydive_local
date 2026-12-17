@@ -20,7 +20,7 @@ from skydive.tools import ToolRegistry, resolve_app_name
 def test_tool_schemas_are_valid_openai_format():
     registry = ToolRegistry(bridge=MagicMock())
     schemas = registry.get_tool_schemas()
-    assert len(schemas) == 17
+    assert len(schemas) == 18
     names = set()
     for schema in schemas:
         assert schema["type"] == "function"
@@ -47,6 +47,7 @@ def test_tool_schemas_are_valid_openai_format():
         "window_control",
         "click_ui_element",
         "keyboard_input",
+        "app_menu",
         "run_applescript",
         "run_shell",
     }
@@ -1130,6 +1131,8 @@ def test_checkbox_suppresses_double_click_and_emits_submit_hint(monkeypatch):
     assert res["ok"] is True
     bridge.click.assert_called_once_with(x=100, y=280, double=False, pid=1003, role="AXCheckBox")
     assert "Form control updated" in res["next_step_hint"]
+    assert "DO NOT REPLY YET" not in res["next_step_hint"]
+    assert "element_id=" not in res["next_step_hint"]
 
 
 def test_observe_ui_after_action_emits_prefilled_overwrite_warning(monkeypatch):
@@ -1296,3 +1299,246 @@ def test_safety_hardened_shell_deobfuscation_and_applescript_block():
     }
     assert classify_tool_call("click_ui_element", {"element_id": 1, "target_label": "Send message"}, ui_cache).level == RiskLevel.SAFE
     assert classify_tool_call("click_ui_element", {"element_id": 2, "target_label": "Send Email"}, ui_cache).level == RiskLevel.CONFIRM
+
+
+def test_format_ui_lines_shows_rich_states_and_rows():
+    reg = ToolRegistry(bridge=MagicMock())
+    rendered = reg._format_ui_lines(
+        [
+            {"id": 1, "role": "AXRow", "label": "macOS VM", "selected": True},
+            {"id": 2, "role": "AXCheckBox", "label": "Accept Terms", "value": "1"},
+            {"id": 3, "role": "AXCheckBox", "label": "Newsletter", "value": "0"},
+            {"id": 4, "role": "AXButton", "label": "Submit", "enabled": False},
+            {"id": 5, "role": "AXTextField", "label": "Search", "value": "abc", "focused": True},
+        ]
+    )
+    assert '[1] AXRow [selected] "macOS VM"' in rendered
+    assert '[2] AXCheckBox [checked] "Accept Terms"' in rendered
+    assert '[3] AXCheckBox [unchecked] "Newsletter"' in rendered
+    assert '[4] AXButton [disabled] "Submit"' in rendered
+    assert '[5] AXTextField [focused] "Search" value="abc"' in rendered
+
+
+def test_click_ui_element_right_click_and_slider_set_value(monkeypatch):
+    monkeypatch.setattr("skydive.tools.time.sleep", lambda _s: None)
+
+    bridge = MagicMock()
+    bridge.get_state.return_value = {
+        "frontmost_app": "System Settings",
+        "pid": 5001,
+        "window_title": "Sound",
+        "running_apps": ["System Settings"],
+    }
+    bridge.get_ui_tree.return_value = {
+        "ok": True,
+        "app": "System Settings",
+        "pid": 5001,
+        "window_title": "Sound",
+        "elements": [
+            {"id": 1, "role": "AXRow", "label": "report.pdf", "x": 120, "y": 200},
+            {"id": 2, "role": "AXSlider", "label": "Output volume", "value": "40", "x": 300, "y": 260},
+        ],
+    }
+    bridge.click.return_value = {"ok": True, "x": 120, "y": 200, "method": "cgevent"}
+    bridge.set_value.return_value = {"ok": True, "role": "AXSlider", "value": 75.0, "method": "ax_set_value"}
+
+    reg = ToolRegistry(bridge=bridge)
+    reg._list_ui_elements()
+
+    rc_res = reg.execute(
+        "click_ui_element",
+        {"target_label": "report.pdf", "element_id": 1, "right_click": True},
+    )
+    assert rc_res["ok"] is True
+    bridge.click.assert_called_once_with(
+        x=120, y=200, double=False, right=True, pid=5001, role="AXRow"
+    )
+
+    sv_res = reg.execute(
+        "click_ui_element",
+        {"target_label": "Output volume", "element_id": 2, "slider_value": "75%"},
+    )
+    assert sv_res["ok"] is True
+    assert sv_res["set_value"]["value"] == 75.0
+    bridge.set_value.assert_called_once_with(
+        x=300, y=260, value="75%", pid=5001, role="AXSlider"
+    )
+
+
+def test_window_control_list_and_focus_window():
+    bridge = MagicMock()
+    bridge.get_state.return_value = {
+        "frontmost_app": "Rex",
+        "pid": 100,
+        "running_app_list": [
+            {"name": "Rex", "pid": 100},
+            {"name": "UTM", "pid": 600},
+        ],
+    }
+    bridge.list_windows.return_value = {
+        "ok": True,
+        "action": "list",
+        "windows": [{"app": "UTM", "pid": 600, "title": "macOS", "minimized": True}],
+        "count": 1,
+    }
+    bridge.focus_window.return_value = {
+        "ok": True,
+        "action": "focus",
+        "app": "UTM",
+        "pid": 600,
+        "title": "macOS",
+        "unminimized": True,
+    }
+
+    reg = ToolRegistry(bridge=bridge)
+    list_res = reg.execute("window_control", {"action": "list_windows", "app_name": "UTM"})
+    assert list_res["ok"] is True and list_res["count"] == 1
+    bridge.list_windows.assert_called_once_with(pid=600)
+
+    focus_res = reg.execute(
+        "window_control",
+        {"action": "focus_window", "app_name": "UTM", "window_title": "macOS"},
+    )
+    assert focus_res["ok"] is True and focus_res["unminimized"] is True
+    bridge.focus_window.assert_called_once_with(title="macOS", pid=600)
+
+
+def test_app_menu_list_click_and_safety_confirm(monkeypatch):
+    monkeypatch.setattr("skydive.tools.time.sleep", lambda _s: None)
+
+    bridge = MagicMock()
+    bridge.get_state.return_value = {
+        "frontmost_app": "TextEdit",
+        "pid": 700,
+        "window_title": "Doc.rtf",
+        "running_app_list": [{"name": "TextEdit", "pid": 700}],
+    }
+    bridge.list_menu_items.return_value = {
+        "ok": True,
+        "app": "TextEdit",
+        "pid": 700,
+        "items": [{"path": "File > Export as PDF...", "enabled": True, "shortcut": "⌘P"}],
+        "count": 1,
+    }
+    bridge.click_menu_item.return_value = {
+        "ok": True,
+        "app": "TextEdit",
+        "pid": 700,
+        "path": "File > Export as PDF...",
+        "method": "ax_menu_press",
+    }
+    bridge.get_ui_tree.return_value = {
+        "ok": True,
+        "app": "TextEdit",
+        "pid": 700,
+        "window_title": "Export",
+        "elements": [{"id": 1, "role": "AXButton", "label": "Save", "x": 400, "y": 300}],
+    }
+
+    reg = ToolRegistry(bridge=bridge)
+    listed = reg.execute("app_menu", {"action": "list", "app_name": "TextEdit", "query": "PDF"})
+    assert listed["ok"] is True
+    assert "File > Export as PDF... (⌘P)" in listed["menu_items_summary"]
+
+    clicked = reg.execute("app_menu", {"action": "click", "path": "File > Export as PDF...", "app_name": "TextEdit"})
+    assert clicked["ok"] is True
+    bridge.click_menu_item.assert_called_once_with(path="File > Export as PDF...", pid=700)
+
+    assert classify_tool_call("app_menu", {"action": "list", "query": "PDF"}).level == RiskLevel.SAFE
+    assert classify_tool_call("app_menu", {"action": "click", "path": "File > Export as PDF..."}).level == RiskLevel.SAFE
+    assert classify_tool_call("app_menu", {"action": "click", "path": "Finder > Empty Trash..."}).level == RiskLevel.CONFIRM
+    assert classify_tool_call("app_menu", {"action": "click", "path": "File > Delete Workspace"}).level == RiskLevel.CONFIRM
+
+
+def test_click_disabled_element_rejected_and_unknown_search_engine_rejected():
+    bridge = MagicMock()
+    reg = ToolRegistry(bridge=bridge)
+    reg.ui_cache = {
+        1: {"id": 1, "role": "AXButton", "label": "Publish Issue", "enabled": False, "x": 100, "y": 200},
+    }
+    res = reg.execute("click_ui_element", {"target_label": "Publish Issue", "element_id": 1})
+    assert res["ok"] is False
+    assert res["disabled"] is True
+    bridge.click.assert_not_called()
+
+    ws_res = reg.execute("web_search", {"query": "Snap", "engine": "safari"})
+    assert ws_res["ok"] is False
+    assert "Unknown search engine" in ws_res["error"]
+
+
+def test_click_ui_element_rejects_unrelated_target_label_mismatch():
+    bridge = MagicMock()
+    reg = ToolRegistry(bridge=bridge)
+    reg.ui_cache = {
+        15: {"id": 15, "role": "AXButton", "label": "Metric 15", "enabled": True, "x": 100, "y": 200},
+    }
+    res = reg.execute("click_ui_element", {"target_label": "Rotate API Keys", "element_id": 15})
+    assert res["ok"] is False
+    assert "Label mismatch" in res["error"]
+    bridge.click.assert_not_called()
+
+
+def test_agent_allows_reclick_after_intervening_action():
+    bridge = MagicMock()
+    bridge.get_state.return_value = {
+        "frontmost_app": "Safari",
+        "window_title": "Billing",
+        "running_apps": ["Safari"],
+    }
+    bridge.is_abort_pressed.return_value = False
+
+    tools = MagicMock()
+    tools.get_tool_schemas.return_value = []
+    tools.ui_cache = {
+        1: {"id": 1, "role": "AXTextField", "label": "Email", "value": ""},
+        4: {"id": 4, "role": "AXButton", "label": "Save", "value": ""},
+    }
+    tools.execute.side_effect = [
+        {"ok": True, "clicked": {"id": 4, "label": "Save"}},
+        {"ok": True, "clicked": {"id": 1, "label": "Email"}, "typed": {"ok": True}},
+        {"ok": True, "clicked": {"id": 4, "label": "Save"}},
+    ]
+
+    llm = MagicMock()
+    llm.decide.side_effect = [
+        ParsedDecision(
+            content="",
+            tool_calls=[ToolCall(id="c1", name="click_ui_element", arguments={"target_label": "Save", "element_id": 4})],
+            raw_output="",
+        ),
+        ParsedDecision(
+            content="",
+            tool_calls=[ToolCall(id="c2", name="click_ui_element", arguments={"target_label": "Email", "element_id": 1, "text": "a@b.com"})],
+            raw_output="",
+        ),
+        ParsedDecision(
+            content="",
+            tool_calls=[ToolCall(id="c3", name="click_ui_element", arguments={"target_label": "Save", "element_id": 4})],
+            raw_output="",
+        ),
+        ParsedDecision(
+            content="Saved email.",
+            tool_calls=[],
+            raw_output="Saved email.",
+        ),
+    ]
+
+    agent = SkydiveAgent(
+        config=SkydiveConfig(max_steps=6, earcons=False),
+        bridge=bridge,
+        llm=llm,
+        tools=tools,
+        feedback=FeedbackManager(earcons=False),
+    )
+    res = agent.run_command("Update Email to a@b.com and click Save")
+    assert res.response == "Saved email."
+    assert tools.execute.call_count == 3
+
+
+def test_window_control_rejects_invalid_action():
+    bridge = MagicMock()
+    reg = ToolRegistry(bridge=bridge)
+    res = reg.execute("window_control", {"action": "new_window", "app_name": "Finder"})
+    assert res["ok"] is False
+    assert "Unsupported window_control action" in res["error"]
+    bridge.manage_window.assert_not_called()
