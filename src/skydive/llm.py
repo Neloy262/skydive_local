@@ -235,10 +235,12 @@ def parse_assistant_output(raw_text: str) -> tuple[str, list[ToolCall]]:
     return cleaned.strip(), []
 
 
-class DecisionModel:
+class MLXPrefixCachedModel:
+    """Reusable MLX-LM wrapper with zero-cold-start trimmed KV prefix caching."""
+
     def __init__(
         self,
-        model_id: str = "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+        model_id: str,
         temperature: float = 0.0,
         max_tokens: int = 512,
         use_prompt_cache: bool = True,
@@ -257,8 +259,22 @@ class DecisionModel:
         self._kv_cache = None
         self._cached_tokens = []
 
+    def share_weights_from(self, other: MLXPrefixCachedModel) -> None:
+        """Share read-only MLX weights/tokenizer from another loaded model while keeping an independent KV cache."""
+        if other.model is None or other.tokenizer is None:
+            other.load()
+        self.model = other.model
+        self.tokenizer = other.tokenizer
+        if self.temperature == other.temperature and other.sampler is not None:
+            self.sampler = other.sampler
+        else:
+            from mlx_lm.sample_utils import make_sampler
+
+            self.sampler = make_sampler(temp=self.temperature)
+        self.reset_cache()
+
     def load(self) -> float:
-        """Load the MLX decision model and sampler into unified memory."""
+        """Load the MLX model and sampler into unified memory."""
         if self.model is not None and self.tokenizer is not None:
             return 0.0
 
@@ -274,12 +290,59 @@ class DecisionModel:
     def warmup(self) -> float:
         return self.load()
 
-    def warmup_prefix(
+    def _build_prompt(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> str:
+        assert self.tokenizer is not None
+        if tools is not None:
+            try:
+                return self.tokenizer.apply_chat_template(
+                    messages,
+                    tools=tools,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+            except TypeError:
+                try:
+                    return self.tokenizer.apply_chat_template(
+                        messages,
+                        tools=tools,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                except TypeError:
+                    pass
+        try:
+            return self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        except TypeError:
+            return self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+
+    @staticmethod
+    def _common_prefix_len(a: list[int], b: list[int], max_len: int) -> int:
+        limit = min(len(a), len(b), max_len)
+        i = 0
+        while i < limit and a[i] == b[i]:
+            i += 1
+        return i
+
+    def _warmup_static_prefix(
         self,
         system_prompt: str,
-        tools: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
     ) -> float:
-        """Pre-fill the static system prompt + tool schema KV prefix once for instant first-command latency."""
+        """Pre-fill the static system prompt (+ optional tool schemas) KV prefix once."""
         if self.model is None or self.tokenizer is None:
             self.load()
         if not self.use_prompt_cache or not hasattr(self.tokenizer, "encode"):
@@ -290,14 +353,14 @@ class DecisionModel:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": "Alpha"},
             ],
-            tools,
+            tools=tools,
         )
         p2 = self._build_prompt(
             [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": "Bravo"},
             ],
-            tools,
+            tools=tools,
         )
         bos = getattr(self.tokenizer, "bos_token", None)
         add_special = bos is None or not p1.startswith(bos)
@@ -328,39 +391,6 @@ class DecisionModel:
         self._kv_cache = cache
         self._cached_tokens = prefix_tokens
         return (time.perf_counter() - t0) * 1000.0
-
-    def _build_prompt(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> str:
-        assert self.tokenizer is not None
-        try:
-            return self.tokenizer.apply_chat_template(
-                messages,
-                tools=tools,
-                tokenize=False,
-                add_generation_prompt=True,
-                enable_thinking=False,
-            )
-        except TypeError:
-            try:
-                return self.tokenizer.apply_chat_template(
-                    messages,
-                    tools=tools,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-            except TypeError:
-                return self.tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-
-    @staticmethod
-    def _common_prefix_len(a: list[int], b: list[int], max_len: int) -> int:
-        limit = min(len(a), len(b), max_len)
-        i = 0
-        while i < limit and a[i] == b[i]:
-            i += 1
-        return i
 
     def _generate_with_prefix_cache(
         self, prompt_str: str
@@ -437,15 +467,15 @@ class DecisionModel:
         self._cached_tokens = full_tokens + gen_tokens
         return raw_output, len(full_tokens), common_len, len(gen_tokens)
 
-    def decide(
+    def generate_raw(
         self,
         messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-    ) -> ParsedDecision:
+        tools: list[dict[str, Any]] | None = None,
+    ) -> tuple[str, float, int, int, int]:
         if self.model is None or self.tokenizer is None:
             self.load()
 
-        prompt = self._build_prompt(messages, tools)
+        prompt = self._build_prompt(messages, tools=tools)
         t0 = time.perf_counter()
         prompt_tokens = 0
         cached_prefix_tokens = 0
@@ -471,6 +501,50 @@ class DecisionModel:
             )
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return (
+            raw_output,
+            elapsed_ms,
+            prompt_tokens,
+            cached_prefix_tokens,
+            generation_tokens,
+        )
+
+
+class DecisionModel(MLXPrefixCachedModel):
+    def __init__(
+        self,
+        model_id: str = "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+        temperature: float = 0.0,
+        max_tokens: int = 512,
+        use_prompt_cache: bool = True,
+    ) -> None:
+        super().__init__(
+            model_id=model_id,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            use_prompt_cache=use_prompt_cache,
+        )
+
+    def warmup_prefix(
+        self,
+        system_prompt: str,
+        tools: list[dict[str, Any]],
+    ) -> float:
+        """Pre-fill the static system prompt + tool schema KV prefix once for instant first-command latency."""
+        return self._warmup_static_prefix(system_prompt, tools=tools)
+
+    def decide(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> ParsedDecision:
+        (
+            raw_output,
+            elapsed_ms,
+            prompt_tokens,
+            cached_prefix_tokens,
+            generation_tokens,
+        ) = self.generate_raw(messages, tools=tools)
 
         content, tool_calls = parse_assistant_output(raw_output)
         return ParsedDecision(

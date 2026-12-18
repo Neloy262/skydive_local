@@ -21,6 +21,7 @@ from skydive.hud import HudController
 from skydive.llm import DecisionModel, ToolCall
 from skydive.safety import SafetyVerdict, is_affirmative_speech
 from skydive.stt import SpeechToText
+from skydive.supervisor import TaskSupervisor
 from skydive.tools import ToolRegistry
 
 
@@ -86,7 +87,17 @@ def _handle_record_event(feedback: FeedbackManager, event: str) -> None:
         feedback.play_stop_listening()
 
 
-def _build_runtime(config: SkydiveConfig) -> tuple[MacBridge, SpeechToText, DecisionModel, ToolRegistry, FeedbackManager, SkydiveAgent]:
+def _build_runtime(
+    config: SkydiveConfig,
+) -> tuple[
+    MacBridge,
+    SpeechToText,
+    DecisionModel,
+    TaskSupervisor | None,
+    ToolRegistry,
+    FeedbackManager,
+    SkydiveAgent,
+]:
     bridge = MacBridge(
         config.bridge_binary,
         config.bridge_source,
@@ -99,6 +110,13 @@ def _build_runtime(config: SkydiveConfig) -> tuple[MacBridge, SpeechToText, Deci
         temperature=config.temperature,
         max_tokens=config.max_tokens,
     )
+    supervisor: TaskSupervisor | None = None
+    if config.supervisor_enabled:
+        supervisor = TaskSupervisor(
+            model_id=config.supervisor_model,
+            temperature=config.supervisor_temperature,
+            max_tokens=config.supervisor_max_tokens,
+        )
     tools = ToolRegistry(bridge)
     hud = HudController(
         config.bridge_binary,
@@ -109,8 +127,15 @@ def _build_runtime(config: SkydiveConfig) -> tuple[MacBridge, SpeechToText, Deci
         speak_responses=config.speak_responses,
         hud=hud,
     )
-    agent = SkydiveAgent(config=config, bridge=bridge, llm=llm, tools=tools, feedback=feedback)
-    return bridge, stt, llm, tools, feedback, agent
+    agent = SkydiveAgent(
+        config=config,
+        bridge=bridge,
+        llm=llm,
+        tools=tools,
+        feedback=feedback,
+        supervisor=supervisor,
+    )
+    return bridge, stt, llm, supervisor, tools, feedback, agent
 
 
 def cmd_doctor(config: SkydiveConfig, prompt_permissions: bool = False) -> int:
@@ -180,6 +205,11 @@ def cmd_doctor(config: SkydiveConfig, prompt_permissions: bool = False) -> int:
         "Decision Model",
         f"{config.llm_model} ({'[green]cached[/green]' if _hf_model_cached(config.llm_model) else '[dim]will download on first run[/dim]'})",
     )
+    if config.supervisor_enabled:
+        sup_status = "[green]cached[/green]" if _hf_model_cached(config.supervisor_model) else "[dim]will download on first run[/dim]"
+        table.add_row("Supervisor Model", f"{config.supervisor_model} ({sup_status}, mode={config.supervisor_mode})")
+    else:
+        table.add_row("Supervisor Model", "[dim]Disabled (--no-supervisor / SKYDIVE_SUPERVISOR=0)[/dim]")
     feedback.console.print(table)
     return 0
 
@@ -213,7 +243,7 @@ def cmd_logs(config: SkydiveConfig, limit: int = 15) -> int:
 
 
 def cmd_run(config: SkydiveConfig, text: str | None, audio_path: str | None) -> int:
-    bridge, stt, llm, _tools, feedback, agent = _build_runtime(config)
+    bridge, stt, llm, supervisor, _tools, feedback, agent = _build_runtime(config)
     try:
         user_text = (text or "").strip()
         if audio_path:
@@ -234,6 +264,18 @@ def cmd_run(config: SkydiveConfig, text: str | None, audio_path: str | None) -> 
         if load_ms > 0:
             feedback.info(f"Decision model ready ({load_ms / 1000.0:.1f}s).")
 
+        if supervisor is not None:
+            if supervisor.model_id == llm.model_id:
+                supervisor.share_weights_from(llm)
+                sup_load_ms = 0.0
+            else:
+                feedback.info(f"Loading supervisor model {config.supervisor_model}...")
+                sup_load_ms = supervisor.load()
+            sup_prefix_ms = supervisor.warmup_prefix()
+            feedback.info(
+                f"Supervisor model ready ({sup_load_ms / 1000.0:.1f}s load, {sup_prefix_ms / 1000.0:.1f}s prefix cache)."
+            )
+
         result = agent.run_command(
             user_text=user_text,
             confirm_fn=lambda tc, v: _terminal_confirm(feedback, tc, v),
@@ -246,7 +288,7 @@ def cmd_run(config: SkydiveConfig, text: str | None, audio_path: str | None) -> 
 
 
 def cmd_listen(config: SkydiveConfig) -> int:
-    bridge, stt, llm, tools, feedback, agent = _build_runtime(config)
+    bridge, stt, llm, supervisor, tools, feedback, agent = _build_runtime(config)
 
     perms = bridge.check_permissions(prompt=False)
     if perms.get("microphone") != "authorized":
@@ -272,6 +314,18 @@ def cmd_listen(config: SkydiveConfig) -> int:
     feedback.info(
         f"Decision model ready ({llm_ms / 1000.0:.1f}s load, {prefix_ms / 1000.0:.1f}s prefix cache)."
     )
+
+    if supervisor is not None:
+        if supervisor.model_id == llm.model_id:
+            supervisor.share_weights_from(llm)
+            sup_ms = 0.0
+        else:
+            feedback.info(f"Warming up Supervisor model ({config.supervisor_model})...")
+            sup_ms = supervisor.warmup()
+        sup_prefix_ms = supervisor.warmup_prefix()
+        feedback.info(
+            f"Supervisor model ready ({sup_ms / 1000.0:.1f}s load, {sup_prefix_ms / 1000.0:.1f}s prefix cache)."
+        )
 
     feedback.console.print(
         "[bold green]Skydive Voice Agent Active[/bold green]\n"
@@ -328,7 +382,7 @@ def cmd_listen(config: SkydiveConfig) -> int:
 
 
 def cmd_repl(config: SkydiveConfig) -> int:
-    bridge, stt, llm, tools, feedback, agent = _build_runtime(config)
+    bridge, stt, llm, supervisor, tools, feedback, agent = _build_runtime(config)
 
     perms = bridge.check_permissions(prompt=False)
     if not perms.get("accessibility"):
@@ -342,10 +396,22 @@ def cmd_repl(config: SkydiveConfig) -> int:
     feedback.info(f"Loading Decision model ({config.llm_model})...")
     llm.warmup()
     prefix_ms = llm.warmup_prefix(SYSTEM_PROMPT, tools.get_tool_schemas())
-    feedback.info(
-        f"Ready (prefix KV cache warmed in {prefix_ms / 1000.0:.1f}s). "
-        "Type a command, press Enter on an empty line to speak, or type 'quit'."
-    )
+    if supervisor is not None:
+        if supervisor.model_id == llm.model_id:
+            supervisor.share_weights_from(llm)
+        else:
+            feedback.info(f"Loading Supervisor model ({config.supervisor_model})...")
+            supervisor.warmup()
+        sup_prefix_ms = supervisor.warmup_prefix()
+        feedback.info(
+            f"Ready (Decision prefix {prefix_ms / 1000.0:.1f}s, Supervisor prefix {sup_prefix_ms / 1000.0:.1f}s). "
+            "Type a command, press Enter on an empty line to speak, or type 'quit'."
+        )
+    else:
+        feedback.info(
+            f"Ready (prefix KV cache warmed in {prefix_ms / 1000.0:.1f}s). "
+            "Type a command, press Enter on an empty line to speak, or type 'quit'."
+        )
 
     stt_warmed = False
     try:
@@ -422,6 +488,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-hud", action="store_true", help="Disable the native floating macOS status HUD.")
     p_run.add_argument("--stt-model", default=None, help="Override MLX Whisper model repo.")
     p_run.add_argument("--llm-model", default=None, help="Override MLX Decision LLM repo.")
+    p_run.add_argument("--supervisor-model", default=None, help="Override MLX small Supervisor LLM repo.")
+    p_run.add_argument("--supervisor-mode", choices=["on_stop", "every_step"], default=None, help="Supervisor mode: on_stop (default, verify on finish) or every_step (stateless ADM per step).")
+    p_run.add_argument("--no-supervisor", action="store_true", help="Disable the small LLM supervisor and use baseline stateful loop.")
     p_run.add_argument("--ssh-target", default=None, help="Execute GUI/OS actions on a remote macOS VM (user@host).")
 
     p_listen = sub.add_parser("listen", help="Run continuous local voice agent loop.")
@@ -431,6 +500,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_listen.add_argument("--no-hud", action="store_true", help="Disable the native floating macOS status HUD.")
     p_listen.add_argument("--stt-model", default=None, help="Override MLX Whisper model repo.")
     p_listen.add_argument("--llm-model", default=None, help="Override MLX Decision LLM repo.")
+    p_listen.add_argument("--supervisor-model", default=None, help="Override MLX small Supervisor LLM repo.")
+    p_listen.add_argument("--supervisor-mode", choices=["on_stop", "every_step"], default=None, help="Supervisor mode: on_stop (default) or every_step.")
+    p_listen.add_argument("--no-supervisor", action="store_true", help="Disable the small LLM supervisor and use baseline stateful loop.")
     p_listen.add_argument("--ssh-target", default=None, help="Execute GUI/OS actions on a remote macOS VM (user@host).")
 
     p_repl = sub.add_parser("repl", help="Interactive hybrid text + voice terminal REPL.")
@@ -440,27 +512,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_repl.add_argument("--no-hud", action="store_true", help="Disable the native floating macOS status HUD.")
     p_repl.add_argument("--stt-model", default=None, help="Override MLX Whisper model repo.")
     p_repl.add_argument("--llm-model", default=None, help="Override MLX Decision LLM repo.")
+    p_repl.add_argument("--supervisor-model", default=None, help="Override MLX small Supervisor LLM repo.")
+    p_repl.add_argument("--supervisor-mode", choices=["on_stop", "every_step"], default=None, help="Supervisor mode: on_stop (default) or every_step.")
+    p_repl.add_argument("--no-supervisor", action="store_true", help="Disable the small LLM supervisor and use baseline stateful loop.")
     p_repl.add_argument("--ssh-target", default=None, help="Execute GUI/OS actions on a remote macOS VM (user@host).")
 
     p_logs = sub.add_parser("logs", help="Display recent commands and safety verdicts from the local audit log.")
     p_logs.add_argument("--limit", type=int, default=15, help="Number of recent entries to display (default: 15).")
 
-    p_bench = sub.add_parser("benchmark", help="Run the 54-case live macOS VM production benchmark suite (zero simulation).")
+    p_bench = sub.add_parser("benchmark", help="Run the 58-case live macOS VM production benchmark suite (zero simulation).")
     p_bench.add_argument("--llm-model", default=None, help="Override MLX Decision LLM repo to benchmark.")
+    p_bench.add_argument("--supervisor-model", default=None, help="Override MLX small Supervisor LLM repo to benchmark.")
+    p_bench.add_argument("--supervisor-mode", choices=["on_stop", "every_step"], default=None, help="Supervisor mode: on_stop (default) or every_step.")
+    p_bench.add_argument("--no-supervisor", action="store_true", help="Disable the small LLM supervisor (baseline A/B mode).")
     p_bench.add_argument("--filter", dest="case_filter", default="", help="Only run cases matching substring in id or category.")
-    p_bench.add_argument("--list", dest="list_cases", action="store_true", help="List all 54 live VM benchmark cases and exit without loading models.")
+    p_bench.add_argument("--list", dest="list_cases", action="store_true", help="List all 58 live VM benchmark cases and exit without loading models.")
     p_bench.add_argument("--json-out", default=None, help="Optional path to save detailed JSON benchmark report.")
     p_bench.add_argument("--ssh-target", default=None, help="Remote macOS VM SSH target (user@host).")
     p_bench.add_argument("--browser", default=None, help="Target browser (default: Safari on remote VM, Helium locally).")
-    p_bench.add_argument("--suite", choices=["full", "phase2", "phase3", "honest", "quick"], default="full", help="Suite size: full (54 tests), phase2 (8 tests), phase3 (10 tests), honest (6 tests), or quick (8 tests).")
+    p_bench.add_argument("--suite", choices=["full", "phase2", "phase3", "honest", "adm", "quick"], default="full", help="Suite size: full (58 tests), phase2 (8 tests), phase3 (10 tests), honest (6 tests), adm (4 tests), or quick (8 tests).")
 
     p_hw = sub.add_parser("hardware-test", help="Alias for `benchmark` (runs the live macOS VM test suite).")
     p_hw.add_argument("--llm-model", default=None, help="Override MLX Decision LLM repo.")
+    p_hw.add_argument("--supervisor-model", default=None, help="Override MLX small Supervisor LLM repo.")
+    p_hw.add_argument("--supervisor-mode", choices=["on_stop", "every_step"], default=None, help="Supervisor mode: on_stop (default) or every_step.")
+    p_hw.add_argument("--no-supervisor", action="store_true", help="Disable the small LLM supervisor (baseline A/B mode).")
     p_hw.add_argument("--filter", dest="hw_filter", default="", help="Only run tests matching substring in id or category.")
     p_hw.add_argument("--json-out", default=None, help="Optional path to save detailed JSON report.")
     p_hw.add_argument("--ssh-target", default=None, help="Run GUI/OS actions against a remote macOS VM (user@host).")
     p_hw.add_argument("--browser", default=None, help="Target browser (default: Safari on remote VM, Helium locally).")
-    p_hw.add_argument("--suite", choices=["full", "phase2", "phase3", "honest", "quick"], default="full", help="Suite size: full (54 tests), phase2 (8 tests), phase3 (10 tests), honest (6 tests), or quick (8 tests).")
+    p_hw.add_argument("--suite", choices=["full", "phase2", "phase3", "honest", "adm", "quick"], default="full", help="Suite size: full (58 tests), phase2 (8 tests), phase3 (10 tests), honest (6 tests), adm (4 tests), or quick (8 tests).")
 
     return parser
 
@@ -474,6 +555,12 @@ def main(argv: list[str] | None = None) -> None:
         config.stt_model = args.stt_model
     if getattr(args, "llm_model", None):
         config.llm_model = args.llm_model
+    if getattr(args, "supervisor_model", None):
+        config.supervisor_model = args.supervisor_model
+    if getattr(args, "supervisor_mode", None):
+        config.supervisor_mode = args.supervisor_mode
+    if getattr(args, "no_supervisor", False):
+        config.supervisor_enabled = False
     if getattr(args, "ssh_target", None):
         config.ssh_target = args.ssh_target
     if getattr(args, "speak", False):
@@ -520,6 +607,9 @@ def main(argv: list[str] | None = None) -> None:
                 ssh_target=config.ssh_target,
                 browser=getattr(args, "browser", None),
                 suite=args.suite,
+                supervisor_model=config.supervisor_model,
+                use_supervisor=config.supervisor_enabled,
+                supervisor_mode=config.supervisor_mode,
             )
             code = 0 if report.passed_count == report.total_count else 1
     elif args.subcommand == "hardware-test":
@@ -532,6 +622,9 @@ def main(argv: list[str] | None = None) -> None:
             ssh_target=config.ssh_target,
             browser=getattr(args, "browser", None),
             suite=getattr(args, "suite", "full"),
+            supervisor_model=config.supervisor_model,
+            use_supervisor=config.supervisor_enabled,
+            supervisor_mode=config.supervisor_mode,
         )
         code = 0 if hw_report.passed_count == hw_report.total_count else 1
     else:

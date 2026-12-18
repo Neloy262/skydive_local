@@ -176,6 +176,25 @@ class FeedbackManager:
             preview = preview[:217] + "..."
         self.console.print(f"  [{style}]-> {name}:[/{style}] [dim]{preview}[/dim]")
 
+    def show_supervisor_verdict(
+        self,
+        satisfied: bool,
+        next_instruction: str = "",
+        latency_ms: float | None = None,
+        step_idx: int | None = None,
+    ) -> None:
+        lat = f" ({latency_ms:.0f} ms)" if latency_ms is not None and latency_ms > 0 else ""
+        prefix = f"[dim][Step {step_idx}][/dim] " if step_idx is not None else ""
+        if satisfied:
+            self.console.print(f"{prefix}[magenta]Supervisor:[/magenta] [green]SATISFIED[/green][dim]{lat}[/dim]")
+        else:
+            instr = next_instruction.strip()
+            if len(instr) > 140:
+                instr = instr[:137] + "..."
+            self.console.print(f"{prefix}[magenta]Supervisor:[/magenta] Next -> {instr}[dim]{lat}[/dim]")
+            badge = f"Step {step_idx}" if step_idx is not None else ""
+            self._hud_update("thinking", "Next step...", instr[:120], badge=badge)
+
     def show_confirmation_banner(self, name: str, arguments: dict[str, Any], reason: str) -> None:
         body = (
             f"[bold]Action:[/bold] {name}\n"

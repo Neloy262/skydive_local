@@ -178,14 +178,16 @@ def test_benchmark_suite_has_38_live_vm_cases_and_no_simulation():
 
     assert not hasattr(bench, "SimulatedMacEnv")
     full_cases = bench.get_benchmark_cases(suite="full")
-    assert len(full_cases) == 54
-    assert len({c.id for c in full_cases}) == 54
+    assert len(full_cases) == 58
+    assert len({c.id for c in full_cases}) == 58
     phase2_cases = bench.get_benchmark_cases(suite="phase2")
     assert len(phase2_cases) == 8
     phase3_cases = bench.get_benchmark_cases(suite="phase3")
     assert len(phase3_cases) == 10
     honest_cases = bench.get_benchmark_cases(suite="honest")
     assert len(honest_cases) == 6
+    adm_cases = bench.get_benchmark_cases(suite="adm")
+    assert len(adm_cases) == 4
     quick_cases = bench.get_benchmark_cases(suite="quick")
     assert len(quick_cases) == 8
 

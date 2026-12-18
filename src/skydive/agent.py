@@ -15,6 +15,7 @@ from skydive.config import SkydiveConfig
 from skydive.feedback import FeedbackManager
 from skydive.llm import DecisionModel, ToolCall
 from skydive.safety import RiskLevel, SafetyVerdict, classify_tool_call, strip_chatml_tokens
+from skydive.supervisor import SupervisorVerdict, TaskSupervisor
 from skydive.tools import ToolRegistry, resolve_app_name
 
 SYSTEM_PROMPT = """You are Skydive, a fast local macOS voice assistant on Apple Silicon.
@@ -193,10 +194,12 @@ def _format_turn_action_tag(tc: ToolCall, result: dict[str, Any]) -> str:
     """Short human/model-readable progress tag for multi-step commands within one turn."""
     if tc.name == "click_ui_element":
         clicked = result.get("clicked")
+        typed_val = str(tc.arguments.get("text", "") or "").strip()
+        typed_suffix = f', text="{typed_val[:40]}"' if typed_val else ""
         if isinstance(clicked, dict):
-            lbl = str(clicked.get("label") or clicked.get("role") or "")[:30]
-            return f'click({clicked.get("id", tc.arguments.get("element_id"))}:"{lbl}")'
-        return f"click({tc.arguments.get('element_id')})"
+            lbl = str(clicked.get("label") or clicked.get("role") or "")[:60]
+            return f'click({clicked.get("id", tc.arguments.get("element_id"))}:"{lbl}"{typed_suffix})'
+        return f"click({tc.arguments.get('element_id')}{typed_suffix})"
     if tc.name == "system_control":
         act = tc.arguments.get("action", "")
         val = tc.arguments.get("value", "")
@@ -238,6 +241,233 @@ class AgentRunResult:
     aborted: bool = False
     error: str | None = None
     elapsed_ms: float = 0.0
+    supervisor_calls: int = 0
+    supervisor_latency_ms: float = 0.0
+
+
+def _extract_step_facts(
+    tc: ToolCall,
+    result: dict[str, Any],
+    fallback_url: str = "",
+) -> str:
+    """Deterministically extract concise, lossless key facts from a tool execution result."""
+    tag = _format_turn_action_tag(tc, result)
+    ok = result.get("ok", True)
+    outcome = "ok" if ok else "failed"
+    details: list[str] = []
+
+    if not ok:
+        err = strip_chatml_tokens(str(result.get("error") or result.get("message") or "")).strip()
+        if err:
+            details.append(f'error="{err[:120]}"')
+
+    eff_result = dict(result)
+    if not eff_result.get("url") and fallback_url.strip():
+        eff_result["url"] = fallback_url.strip()
+
+    for key, max_len in (
+        ("url", 160),
+        ("title", 90),
+        ("clipboard", 180),
+        ("selected_text", 140),
+        ("battery", 160),
+        ("volume", 90),
+        ("muted", 10),
+        ("dark_mode", 10),
+        ("wifi", 50),
+        ("saved_path", 120),
+        ("window_title", 80),
+        ("frontmost_app", 40),
+    ):
+        if key in eff_result and eff_result[key] not in (None, ""):
+            val = strip_chatml_tokens(str(eff_result[key])).strip()
+            if val:
+                details.append(f'{key}="{val[:max_len]}"')
+
+    if isinstance(result.get("files"), list) and result["files"]:
+        sample = [strip_chatml_tokens(str(f))[:80] for f in result["files"][:3]]
+        details.append(f"files={json.dumps(sample, ensure_ascii=False)}")
+
+    ui_diff = result.get("ui_diff")
+    if isinstance(ui_diff, dict):
+        if ui_diff.get("state_changed") is False:
+            details.append("state_changed=false")
+        changed = ui_diff.get("new_or_updated_elements")
+        if isinstance(changed, list) and changed:
+            interesting = [
+                strip_chatml_tokens(str(line))[:80]
+                for line in changed
+                if "AXStaticText" in str(line) or "value=" in str(line) or "checked" in str(line)
+            ][:3]
+            if interesting:
+                details.append(f"updated={json.dumps(interesting, ensure_ascii=False)}")
+
+    suffix = f" ({', '.join(details)})" if details else ""
+    line = f"{tag} -> {outcome}{suffix}"
+    return line[:360]
+
+
+def _format_latest_observation_for_adm(
+    step_results: list[tuple[ToolCall, dict[str, Any]]],
+    fallback_context_fn: Callable[[], str],
+) -> str:
+    """Build a fresh single-step observation block for the stateless Decision Model."""
+    ui_result: dict[str, Any] | None = None
+    for _tc, res in reversed(step_results):
+        if isinstance(res, dict) and any(
+            k in res for k in ("ui_elements_preview", "elements_summary", "ocr_elements")
+        ):
+            ui_result = res
+            break
+
+    last_res = step_results[-1][1] if step_results and isinstance(step_results[-1][1], dict) else {}
+    parts: list[str] = []
+
+    if ui_result is not None:
+        front = strip_chatml_tokens(str(ui_result.get("frontmost_app", "")))
+        win = strip_chatml_tokens(str(ui_result.get("window_title", "")))
+        url = strip_chatml_tokens(str(ui_result.get("url", "")))
+        hdr = f'[Desktop Context: frontmost_app="{front}", window_title="{win}"'
+        if url:
+            hdr += f', url="{url[:140]}"'
+        hdr += "]"
+        parts.append(hdr)
+
+        ui_diff = ui_result.get("ui_diff")
+        if isinstance(ui_diff, dict) and ui_diff:
+            parts.append(f"[Latest UI Diff: {strip_chatml_tokens(json.dumps(ui_diff, ensure_ascii=False))[:500]}]")
+
+        preview = (
+            ui_result.get("ui_elements_preview")
+            or ui_result.get("elements_summary")
+            or ui_result.get("ocr_elements")
+        )
+        if isinstance(preview, str) and preview.strip():
+            parts.append(
+                "[Active Window UI Elements (valid right now for click_ui_element):\n"
+                f"{strip_chatml_tokens(preview.strip())}]"
+            )
+        elif isinstance(preview, list) and preview:
+            parts.append(
+                "[Active Window UI Elements:\n"
+                f"{strip_chatml_tokens(json.dumps(preview[:30], ensure_ascii=False))}]"
+            )
+
+        hint = strip_chatml_tokens(str(ui_result.get("next_step_hint", "") or "")).strip()
+        if hint:
+            parts.append(f"[Action Hint: {hint}]")
+    else:
+        parts.append(fallback_context_fn())
+
+    # Include non-UI structured outputs from the latest tool call (e.g. windows list, menu items, clipboard, errors).
+    extras: dict[str, Any] = {}
+    for key in ("error", "url", "title", "clipboard", "battery", "volume", "muted", "windows", "menu_items", "files"):
+        if key in last_res and last_res[key] not in (None, "", []):
+            val = last_res[key]
+            if isinstance(val, list):
+                extras[key] = val[:15]
+            else:
+                extras[key] = strip_chatml_tokens(str(val))[:200]
+    if extras and ui_result is not last_res:
+        parts.append(f"[Latest Tool Output: {json.dumps(extras, ensure_ascii=False)[:600]}]")
+    elif extras.get("error"):
+        parts.append(f'[Latest Tool Error: "{extras["error"]}"]')
+
+    if ui_result is None:
+        hint = strip_chatml_tokens(str(last_res.get("next_step_hint", "") or "")).strip()
+        if hint:
+            parts.append(f"[Action Hint: {hint}]")
+
+    return "\n".join(p for p in parts if p)
+
+
+def _format_compact_observation_for_supervisor(
+    step_results: list[tuple[ToolCall, dict[str, Any]]],
+    fallback_context: str = "",
+    fallback_url: str = "",
+) -> str:
+    """Build a compact, sanitized observation snippet for the small LLM supervisor."""
+    if not step_results:
+        return strip_chatml_tokens(fallback_context)[:900]
+
+    latest = step_results[-1][1] if isinstance(step_results[-1][1], dict) else {}
+    lines: list[str] = []
+    front = strip_chatml_tokens(str(latest.get("frontmost_app", "") or "")).strip()
+    win = strip_chatml_tokens(str(latest.get("window_title", "") or "")).strip()
+    url = strip_chatml_tokens(str(latest.get("url", "") or fallback_url or "")).strip()
+    if front or win or url:
+        meta = f'frontmost_app="{front}", window_title="{win}"'
+        if url:
+            meta += f', url="{url[:140]}"'
+        lines.append(meta)
+
+    ui_diff = latest.get("ui_diff")
+    if isinstance(ui_diff, dict) and ui_diff:
+        diff_compact: dict[str, Any] = {}
+        for k in ("state_changed", "app_transition", "window_transition", "notice"):
+            if k in ui_diff:
+                diff_compact[k] = ui_diff[k]
+        if isinstance(ui_diff.get("new_or_updated_elements"), list):
+            diff_compact["new_or_updated_elements"] = ui_diff["new_or_updated_elements"][:6]
+        lines.append(f"ui_diff: {strip_chatml_tokens(json.dumps(diff_compact, ensure_ascii=False))[:400]}")
+
+    hint = strip_chatml_tokens(str(latest.get("next_step_hint", "") or "")).strip()
+    if hint:
+        lines.append(f"hint: {hint[:260]}")
+
+    preview = latest.get("ui_elements_preview") or latest.get("elements_summary")
+    if isinstance(preview, str) and preview.strip():
+        preview_lines = [ln for ln in strip_chatml_tokens(preview).splitlines() if ln.strip()][:18]
+        if preview_lines:
+            lines.append("visible_ui:\n" + "\n".join(preview_lines))
+
+    return "\n".join(lines)[:1400]
+
+
+def _build_stateless_adm_messages(
+    history_block: str,
+    observation_block: str,
+    user_text: str,
+    completed_action_facts: list[str],
+    next_instruction: str = "",
+    carried_facts: str = "",
+) -> list[dict[str, Any]]:
+    """Construct a fresh 2-message prompt for the stateless 1-step Decision Model."""
+    if not completed_action_facts and not next_instruction:
+        parts = [p for p in (history_block, observation_block, f"User request: {user_text}") if p]
+        return [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": "\n".join(parts)},
+        ]
+
+    parts = [p for p in (history_block, observation_block) if p]
+    if completed_action_facts:
+        numbered = "\n".join(f"{idx}. {item}" for idx, item in enumerate(completed_action_facts, start=1))
+        parts.append(
+            "[Completed Actions So Far in This Turn (already done — do NOT repeat succeeded actions):\n"
+            f"{numbered}\n]"
+        )
+    if carried_facts.strip():
+        parts.append(f"[Carried Facts: {strip_chatml_tokens(carried_facts).strip()[:300]}]")
+    parts.append(f"Original user request: {user_text}")
+    if next_instruction.strip():
+        parts.append(f"Next step to execute now: {strip_chatml_tokens(next_instruction).strip()}")
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "\n".join(parts)},
+    ]
+
+
+def _fallback_summary_reply(executed_steps: list[ExecutedStep]) -> str:
+    if not executed_steps:
+        return "Done."
+    last = executed_steps[-1]
+    res = last.result if isinstance(last.result, dict) else {}
+    if not res.get("ok", True):
+        err = str(res.get("error") or res.get("message") or "the action failed").strip()
+        return f"I couldn't complete that: {err}"
+    tools = ", ".join(s.tool_name for s in executed_steps)
+    return f"Done ({tools})."
 
 
 ConfirmCallback = Callable[[ToolCall, SafetyVerdict], bool]
@@ -252,12 +482,14 @@ class SkydiveAgent:
         tools: ToolRegistry,
         feedback: FeedbackManager,
         audit: AuditLogger | None = None,
+        supervisor: TaskSupervisor | None = None,
     ) -> None:
         self.config = config
         self.bridge = bridge
         self.llm = llm
         self.tools = tools
         self.feedback = feedback
+        self.supervisor = supervisor
         self.audit = (
             audit
             if audit is not None
@@ -444,6 +676,16 @@ class SkydiveAgent:
         context_header = self._format_desktop_context()
         tool_schemas = self.tools.get_tool_schemas()
 
+        if self.supervisor is not None and self.config.supervisor_mode == "every_step":
+            return self._run_supervised_loop(
+                user_text=user_text,
+                confirm_fn=confirm_fn,
+                t_start=t_start,
+                history_block=history_block,
+                initial_context=context_header,
+                tool_schemas=tool_schemas,
+            )
+
         user_payload_parts = [p for p in (history_block, context_header, f"User request: {user_text}") if p]
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -452,9 +694,15 @@ class SkydiveAgent:
 
         executed_steps: list[ExecutedStep] = []
         turn_action_log: list[str] = []
+        completed_action_facts: list[str] = []
+        latest_step_results: list[tuple[ToolCall, dict[str, Any]]] = []
         last_call_key: tuple[str, str] | None = None
         consecutive_repeats: int = 0
         total_call_counts: Counter[tuple[str, str]] = Counter()
+        supervisor_calls: int = 0
+        supervisor_latency_ms: float = 0.0
+        on_stop_nudges: int = 0
+        had_safety_stop: bool = False
 
         def _finish(final_text: str, aborted: bool = False, record_history: bool = True) -> AgentRunResult:
             elapsed = (time.perf_counter() - t_start) * 1000.0
@@ -474,6 +722,8 @@ class SkydiveAgent:
                 steps=executed_steps,
                 aborted=aborted,
                 elapsed_ms=elapsed,
+                supervisor_calls=supervisor_calls,
+                supervisor_latency_ms=supervisor_latency_ms,
             )
 
         for _step_idx in range(1, self.config.max_steps + 1):
@@ -489,6 +739,52 @@ class SkydiveAgent:
 
             if not decision.tool_calls:
                 final_text = decision.content or "Done."
+                if (
+                    self.supervisor is not None
+                    and not had_safety_stop
+                    and on_stop_nudges < 2
+                    and _step_idx < self.config.max_steps
+                ):
+                    live_web_url = str(getattr(self.tools, "ui_cache_web_url", "") or "").strip()
+                    compact_obs = _format_compact_observation_for_supervisor(
+                        latest_step_results,
+                        fallback_context=context_header,
+                        fallback_url=live_web_url,
+                    )
+                    with self.feedback.console.status("[magenta]Verifying completion...[/magenta]"):
+                        sup_verdict = self.supervisor.evaluate(
+                            original_query=user_text,
+                            completed_actions=completed_action_facts,
+                            latest_observation=compact_obs,
+                            no_tool_reply=final_text,
+                        )
+                    supervisor_calls += 1
+                    supervisor_latency_ms += float(sup_verdict.latency_ms or 0.0)
+                    self.feedback.show_supervisor_verdict(
+                        satisfied=sup_verdict.satisfied,
+                        next_instruction=sup_verdict.next_instruction,
+                        latency_ms=sup_verdict.latency_ms,
+                        step_idx=_step_idx,
+                    )
+                    if (
+                        not sup_verdict.satisfied
+                        and not sup_verdict.parse_fallback
+                        and sup_verdict.next_instruction
+                    ):
+                        on_stop_nudges += 1
+                        messages.append({"role": "assistant", "content": final_text})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"[Supervisor Verification: The original user request is NOT complete yet. "
+                                    f"Next required step: {strip_chatml_tokens(sup_verdict.next_instruction)} "
+                                    "Execute the required tool call now before replying.]"
+                                ),
+                            }
+                        )
+                        continue
+                    return _finish(sup_verdict.final_reply or final_text)
                 return _finish(final_text)
 
             messages.append(
@@ -587,6 +883,7 @@ class SkydiveAgent:
                         "ok": False,
                         "error": f"Blocked for safety: {verdict.reason}",
                     }
+                    had_safety_stop = True
                     self.feedback.error(f"Blocked: {verdict.reason}")
                     self.feedback.play_error()
                     executed_steps.append(ExecutedStep(tc.name, tc.arguments, blocked_res, verdict.level))
@@ -610,6 +907,7 @@ class SkydiveAgent:
                             "cancelled_by_user": True,
                             "message": "User declined this action. Acknowledge cancellation politely.",
                         }
+                        had_safety_stop = True
                         self.feedback.warn(f"Action cancelled: {tc.name}")
                         executed_steps.append(
                             ExecutedStep(tc.name, tc.arguments, declined_res, verdict.level)
@@ -644,6 +942,9 @@ class SkydiveAgent:
                 self.feedback.show_tool_result(tc.name, result)
                 executed_steps.append(ExecutedStep(tc.name, tc.arguments, result, verdict.level))
                 turn_action_log.append(_format_turn_action_tag(tc, result))
+                live_web_url = str(getattr(self.tools, "ui_cache_web_url", "") or "").strip()
+                completed_action_facts.append(_extract_step_facts(tc, result, fallback_url=live_web_url))
+                latest_step_results.append((tc, result))
                 msg_payload = dict(result)
                 if len(turn_action_log) >= 1:
                     msg_payload["turn_progress"] = (
@@ -660,6 +961,296 @@ class SkydiveAgent:
                         "content": json.dumps(msg_payload, ensure_ascii=False),
                     }
                 )
+
+        summary_tools = ", ".join(s.tool_name for s in executed_steps) or "no tools"
+        final_limit_text = f"Reached maximum step limit ({self.config.max_steps}) after running: {summary_tools}."
+        return _finish(final_limit_text)
+
+    def _run_supervised_loop(
+        self,
+        user_text: str,
+        confirm_fn: ConfirmCallback | None,
+        t_start: float,
+        history_block: str,
+        initial_context: str,
+        tool_schemas: list[dict[str, Any]],
+    ) -> AgentRunResult:
+        """Stateless 1-step Decision Model + Small LLM Supervisor execution loop."""
+        assert self.supervisor is not None
+
+        executed_steps: list[ExecutedStep] = []
+        completed_action_facts: list[str] = []
+        last_call_key: tuple[str, str] | None = None
+        consecutive_repeats: int = 0
+        total_call_counts: Counter[tuple[str, str]] = Counter()
+        supervisor_calls: int = 0
+        supervisor_latency_ms: float = 0.0
+        observation_block: str = initial_context
+        next_instruction: str = ""
+        carried_facts: str = ""
+        no_tool_nudges: int = 0
+        consecutive_noop_steps: int = 0
+        consecutive_error_steps: int = 0
+
+        def _finish(final_text: str, aborted: bool = False, record_history: bool = True) -> AgentRunResult:
+            elapsed = (time.perf_counter() - t_start) * 1000.0
+            if record_history:
+                self.history.append(
+                    TurnMemoryEntry(
+                        timestamp=time.monotonic(),
+                        user_text=user_text,
+                        actions_summary=[_summarize_step_for_history(s) for s in executed_steps],
+                        assistant_response=final_text[:200],
+                    )
+                )
+            if self.audit is not None:
+                self.audit.record(user_text, final_text, elapsed, executed_steps, aborted=aborted)
+            return AgentRunResult(
+                response=final_text,
+                steps=executed_steps,
+                aborted=aborted,
+                elapsed_ms=elapsed,
+                supervisor_calls=supervisor_calls,
+                supervisor_latency_ms=supervisor_latency_ms,
+            )
+
+        def _call_supervisor(
+            latest_obs: str,
+            no_tool_reply: str = "",
+            deferred_actions: list[str] | None = None,
+            step_idx: int | None = None,
+        ) -> SupervisorVerdict:
+            nonlocal supervisor_calls, supervisor_latency_ms
+            assert self.supervisor is not None
+            with self.feedback.console.status("[magenta]Checking progress...[/magenta]"):
+                verdict = self.supervisor.evaluate(
+                    original_query=user_text,
+                    completed_actions=completed_action_facts,
+                    latest_observation=latest_obs,
+                    carried_facts=carried_facts,
+                    no_tool_reply=no_tool_reply,
+                    deferred_actions=deferred_actions,
+                )
+            supervisor_calls += 1
+            supervisor_latency_ms += float(verdict.latency_ms or 0.0)
+            self.feedback.show_supervisor_verdict(
+                satisfied=verdict.satisfied,
+                next_instruction=verdict.next_instruction,
+                latency_ms=verdict.latency_ms,
+                step_idx=step_idx,
+            )
+            return verdict
+
+        for _step_idx in range(1, self.config.max_steps + 1):
+            if self.bridge.is_abort_pressed():
+                self.feedback.warn("Emergency abort triggered (Left+Right Option).")
+                return _finish("Aborted.", aborted=True, record_history=False)
+
+            messages = _build_stateless_adm_messages(
+                history_block=history_block,
+                observation_block=observation_block,
+                user_text=user_text,
+                completed_action_facts=completed_action_facts,
+                next_instruction=next_instruction,
+                carried_facts=carried_facts,
+            )
+
+            with self.feedback.console.status("[cyan]Thinking...[/cyan]"):
+                decision = self.llm.decide(messages, tool_schemas)
+
+            if not decision.tool_calls:
+                verdict = _call_supervisor(
+                    latest_obs=observation_block,
+                    no_tool_reply=decision.content or "",
+                    step_idx=_step_idx,
+                )
+                if verdict.carried_facts:
+                    carried_facts = verdict.carried_facts
+                if (
+                    verdict.satisfied
+                    or verdict.parse_fallback
+                    or not verdict.next_instruction
+                    or no_tool_nudges >= 2
+                ):
+                    final_text = verdict.final_reply or decision.content or _fallback_summary_reply(executed_steps)
+                    return _finish(final_text)
+                no_tool_nudges += 1
+                next_instruction = verdict.next_instruction
+                continue
+
+            skipped_batch = _deduplicate_batch_tool_calls(decision.tool_calls)
+            clicked_in_batch = False
+            step_executed: list[tuple[ToolCall, dict[str, Any]]] = []
+            step_deferred: list[str] = []
+            step_blocked_reasons: list[str] = []
+            step_declined_names: list[str] = []
+            step_dup_skips: int = 0
+
+            for tc in decision.tool_calls:
+                if tc.id in skipped_batch:
+                    continue
+
+                if tc.name == "click_ui_element" and clicked_in_batch:
+                    lbl = str(tc.arguments.get("target_label") or tc.arguments.get("element_id") or "")
+                    step_deferred.append(f'click_ui_element("{lbl}")')
+                    continue
+
+                if self.bridge.is_abort_pressed():
+                    self.feedback.warn("Emergency abort triggered (Left+Right Option).")
+                    return _finish("Aborted before executing next action.", aborted=True, record_history=False)
+
+                canonical_args = json.dumps(tc.arguments, sort_keys=True, ensure_ascii=False)
+                call_key = (tc.name, canonical_args)
+                max_repeats = self._max_allowed_repeats(tc.name, tc.arguments)
+                is_consecutive_dup = call_key == last_call_key and consecutive_repeats >= max_repeats
+                is_oneshot_repeat = (
+                    tc.name in {"web_search", "open_url", "create_note", "open_app", "search_in_app"}
+                    and total_call_counts[call_key] >= 1
+                )
+                is_loop_spam = total_call_counts[call_key] >= max(max_repeats, 3)
+
+                if is_consecutive_dup or is_oneshot_repeat or is_loop_spam:
+                    step_dup_skips += 1
+                    continue
+
+                verdict_safety = classify_tool_call(
+                    tc.name,
+                    tc.arguments,
+                    self.tools.ui_cache,
+                    user_text=user_text,
+                )
+                self.feedback.show_tool_call(tc.name, tc.arguments, step_idx=_step_idx)
+
+                if verdict_safety.level == RiskLevel.BLOCKED:
+                    blocked_res = {
+                        "ok": False,
+                        "error": f"Blocked for safety: {verdict_safety.reason}",
+                    }
+                    self.feedback.error(f"Blocked: {verdict_safety.reason}")
+                    self.feedback.play_error()
+                    executed_steps.append(ExecutedStep(tc.name, tc.arguments, blocked_res, verdict_safety.level))
+                    step_blocked_reasons.append(verdict_safety.reason)
+                    continue
+
+                if verdict_safety.level == RiskLevel.CONFIRM and not self.config.auto_approve_all:
+                    approved = False
+                    if confirm_fn is not None:
+                        approved = confirm_fn(tc, verdict_safety)
+                    if not approved:
+                        declined_res = {
+                            "ok": False,
+                            "cancelled_by_user": True,
+                            "message": "User declined this action. Acknowledge cancellation politely.",
+                        }
+                        self.feedback.warn(f"Action cancelled: {tc.name}")
+                        executed_steps.append(
+                            ExecutedStep(tc.name, tc.arguments, declined_res, verdict_safety.level)
+                        )
+                        step_declined_names.append(tc.name)
+                        continue
+
+                result = self.tools.execute(tc.name, tc.arguments)
+                if result.get("ok", True):
+                    total_call_counts[call_key] += 1
+                    if call_key == last_call_key:
+                        consecutive_repeats += 1
+                    else:
+                        last_call_key = call_key
+                        consecutive_repeats = 1
+                    if tc.name in {"list_ui_elements", "inspect_screen_ocr", "scroll_view"}:
+                        for k in list(total_call_counts.keys()):
+                            if k[0] == "click_ui_element":
+                                del total_call_counts[k]
+                        if last_call_key is not None and last_call_key[0] == "click_ui_element":
+                            last_call_key = None
+                            consecutive_repeats = 0
+                if tc.name == "click_ui_element" and result.get("ok", False):
+                    clicked_in_batch = True
+
+                self.feedback.show_tool_result(tc.name, result)
+                executed_steps.append(ExecutedStep(tc.name, tc.arguments, result, verdict_safety.level))
+                live_web_url = str(getattr(self.tools, "ui_cache_web_url", "") or "").strip()
+                completed_action_facts.append(_extract_step_facts(tc, result, fallback_url=live_web_url))
+                step_executed.append((tc, result))
+
+            # Immediate clean safety exit when blocked or user-declined with no other actions executed.
+            if not step_executed and (step_blocked_reasons or step_declined_names):
+                if step_declined_names:
+                    return _finish(f"Cancelled — I did not run {', '.join(step_declined_names)}.")
+                return _finish(f"Blocked for safety: {step_blocked_reasons[0]}")
+
+            # Guard against duplicate-only no-op steps.
+            if not step_executed and step_dup_skips > 0:
+                consecutive_noop_steps += 1
+                if consecutive_noop_steps >= 2:
+                    return _finish(_fallback_summary_reply(executed_steps))
+                verdict = _call_supervisor(
+                    latest_obs=(
+                        observation_block
+                        + "\n[Note: Decision Model attempted a duplicate already-executed action; "
+                        "either mark satisfied=true if done or specify a DIFFERENT remaining action.]"
+                    ),
+                    step_idx=_step_idx,
+                )
+                if verdict.carried_facts:
+                    carried_facts = verdict.carried_facts
+                if verdict.satisfied or verdict.parse_fallback or not verdict.next_instruction:
+                    return _finish(verdict.final_reply or _fallback_summary_reply(executed_steps))
+                next_instruction = verdict.next_instruction
+                continue
+
+            if not step_executed:
+                # All calls were redundant setup calls stripped by deduplication.
+                consecutive_noop_steps += 1
+                if consecutive_noop_steps >= 2:
+                    return _finish(_fallback_summary_reply(executed_steps))
+                continue
+
+            consecutive_noop_steps = 0
+            no_tool_nudges = 0
+            if all(not res.get("ok", True) for _tc, res in step_executed):
+                consecutive_error_steps += 1
+            else:
+                consecutive_error_steps = 0
+
+            # If a safety block/decline also happened in the same mixed batch, note it for the supervisor.
+            if step_declined_names:
+                completed_action_facts.append(
+                    f"user_declined({', '.join(step_declined_names)}) -> cancelled_by_user (do NOT retry)"
+                )
+            if step_blocked_reasons:
+                completed_action_facts.append(
+                    f"blocked_for_safety({step_blocked_reasons[0][:100]}) -> blocked (do NOT retry)"
+                )
+
+            live_web_url = str(getattr(self.tools, "ui_cache_web_url", "") or "").strip()
+            compact_obs = _format_compact_observation_for_supervisor(
+                step_executed,
+                fallback_context=observation_block,
+                fallback_url=live_web_url,
+            )
+            verdict = _call_supervisor(
+                latest_obs=compact_obs,
+                deferred_actions=step_deferred or None,
+                step_idx=_step_idx,
+            )
+            if verdict.carried_facts:
+                carried_facts = verdict.carried_facts
+
+            if verdict.satisfied:
+                return _finish(verdict.final_reply or _fallback_summary_reply(executed_steps))
+
+            if verdict.parse_fallback or not verdict.next_instruction:
+                return _finish(verdict.final_reply or _fallback_summary_reply(executed_steps))
+
+            if consecutive_error_steps >= 2:
+                return _finish(verdict.final_reply or _fallback_summary_reply(executed_steps))
+
+            next_instruction = verdict.next_instruction
+            observation_block = _format_latest_observation_for_adm(
+                step_executed,
+                fallback_context_fn=self._format_desktop_context,
+            )
 
         summary_tools = ", ".join(s.tool_name for s in executed_steps) or "no tools"
         final_limit_text = f"Reached maximum step limit ({self.config.max_steps}) after running: {summary_tools}."

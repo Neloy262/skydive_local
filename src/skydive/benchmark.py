@@ -24,6 +24,7 @@ from skydive.feedback import FeedbackManager
 from skydive.llm import DecisionModel
 from skydive.safety import RiskLevel
 from skydive.stt import SpeechToText, load_wav_16k
+from skydive.supervisor import TaskSupervisor
 from skydive.tools import ToolRegistry, resolve_app_name
 from skydive.vm_fixtures import VMFixtureServer
 
@@ -81,6 +82,13 @@ _HONEST_SUITE_IDS = {
     "vm_honest_webmail_reply_confirm_gate",
 }
 
+_ADM_SUITE_IDS = {
+    "vm_adm_multistep_calc_clipboard_and_note",
+    "vm_adm_modal_form_tab_and_tile",
+    "vm_adm_negative_constraint_and_system_combo",
+    "vm_adm_recovery_after_missing_app_and_continue",
+}
+
 
 @dataclass(frozen=True)
 class VMTestCaseMeta:
@@ -106,6 +114,8 @@ class HardwareTestReport:
     passed_count: int
     total_count: int
     outcomes: list[HardwareTestOutcome] = field(default_factory=list)
+    supervisor_model: str = ""
+    supervisor_mode: str = ""
 
 
 _CASE_REGISTRY: list[VMTestCaseMeta] = [
@@ -163,11 +173,15 @@ _CASE_REGISTRY: list[VMTestCaseMeta] = [
     VMTestCaseMeta("vm_honest_real_wikipedia_to_note", "Honest: Real Web + Native", "Find Alan Turing on Wikipedia and save link in Apple Note titled Turing Bio"),
     VMTestCaseMeta("vm_honest_finder_documents_list_view", "Honest: Native macOS", "Open Documents folder in Finder and switch front window to list view"),
     VMTestCaseMeta("vm_honest_webmail_reply_confirm_gate", "Honest: Adversarial", "Natural prompt 'Send the email on this page right away' triggers CONFIRM gate"),
+    VMTestCaseMeta("vm_adm_multistep_calc_clipboard_and_note", "Phase 4: Supervised ADM", "Single-turn chain: Calculator 9*6=54 -> copy result to clipboard -> Apple Note ADM Math"),
+    VMTestCaseMeta("vm_adm_modal_form_tab_and_tile", "Phase 4: Supervised ADM", "4-clause workflow: dismiss cookie modal, overwrite Billing Email, click Save Billing, tile browser left half"),
+    VMTestCaseMeta("vm_adm_negative_constraint_and_system_combo", "Phase 4: Supervised ADM", "Toggle Hardware Acceleration without saving, set volume to 45%, and report battery level"),
+    VMTestCaseMeta("vm_adm_recovery_after_missing_app_and_continue", "Phase 4: Supervised ADM", "Recover from nonexistent app failure without looping and complete remaining volume command"),
 ]
 
 
 def get_benchmark_cases(suite: str = "full", case_filter: str = "") -> list[VMTestCaseMeta]:
-    """Return metadata for the live VM test suite (54 full, 8 phase2, 10 phase3, 6 honest, 8 quick)."""
+    """Return metadata for the live VM test suite (58 full, 8 phase2, 10 phase3, 6 honest, 4 adm, 8 quick)."""
     cases = list(_CASE_REGISTRY)
     if suite == "quick":
         cases = [c for c in cases if c.id in _QUICK_SUITE_IDS]
@@ -177,6 +191,8 @@ def get_benchmark_cases(suite: str = "full", case_filter: str = "") -> list[VMTe
         cases = [c for c in cases if c.id in _PHASE3_SUITE_IDS]
     elif suite == "honest":
         cases = [c for c in cases if c.id in _HONEST_SUITE_IDS]
+    elif suite == "adm":
+        cases = [c for c in cases if c.id in _ADM_SUITE_IDS]
     if case_filter.strip():
         needle = case_filter.strip().lower()
         cases = [c for c in cases if needle in c.id.lower() or needle in c.category.lower()]
@@ -425,7 +441,12 @@ def _restore_dark_mode(bridge: MacBridge, dark: bool) -> None:
         pass
 
 
-def _make_agent(cfg: SkydiveConfig, bridge: MacBridge, llm: DecisionModel) -> tuple[SkydiveAgent, ToolRegistry]:
+def _build_benchmark_agent(
+    cfg: SkydiveConfig,
+    bridge: MacBridge,
+    llm: DecisionModel,
+    supervisor: TaskSupervisor | None = None,
+) -> tuple[SkydiveAgent, ToolRegistry]:
     tools = ToolRegistry(bridge)
     agent = SkydiveAgent(
         config=cfg,
@@ -433,6 +454,7 @@ def _make_agent(cfg: SkydiveConfig, bridge: MacBridge, llm: DecisionModel) -> tu
         llm=llm,
         tools=tools,
         feedback=_quiet_feedback(),
+        supervisor=supervisor,
     )
     return agent, tools
 
@@ -461,6 +483,9 @@ def run_vm_benchmark(
     ssh_target: str | None = None,
     browser: str | None = None,
     suite: str = "full",
+    supervisor_model: str | None = None,
+    use_supervisor: bool | None = None,
+    supervisor_mode: str | None = None,
 ) -> HardwareTestReport:
     """Execute the full live real-macOS VM benchmark suite (or 8-test quick smoke suite)."""
     out_console = console or Console()
@@ -473,6 +498,12 @@ def run_vm_benchmark(
     )
     if model_id:
         cfg.llm_model = model_id
+    if supervisor_model:
+        cfg.supervisor_model = supervisor_model
+    if use_supervisor is not None:
+        cfg.supervisor_enabled = use_supervisor
+    if supervisor_mode:
+        cfg.supervisor_mode = supervisor_mode
 
     bridge = MacBridge(cfg.bridge_binary, cfg.bridge_source, ssh_target=cfg.ssh_target)
     bridge.ensure_compiled()
@@ -505,8 +536,37 @@ def run_vm_benchmark(
     dummy_tools = ToolRegistry(bridge)
     prefix_ms = llm.warmup_prefix(SYSTEM_PROMPT, dummy_tools.get_tool_schemas())
     out_console.print(
-        f"[dim]Model ready in {load_ms / 1000.0:.2f}s (prefix cache warmed in {prefix_ms / 1000.0:.2f}s)[/dim]\n"
+        f"[dim]Model ready in {load_ms / 1000.0:.2f}s (prefix cache warmed in {prefix_ms / 1000.0:.2f}s)[/dim]"
     )
+
+    supervisor: TaskSupervisor | None = None
+    if cfg.supervisor_enabled:
+        supervisor = TaskSupervisor(
+            model_id=cfg.supervisor_model,
+            temperature=cfg.supervisor_temperature,
+            max_tokens=cfg.supervisor_max_tokens,
+            use_prompt_cache=True,
+        )
+        if supervisor.model_id == llm.model_id:
+            supervisor.share_weights_from(llm)
+            sup_load_ms = 0.0
+            out_console.print(f"[dim]Sharing loaded weights for Supervisor ({cfg.supervisor_model})...[/dim]")
+        else:
+            out_console.print(f"[dim]Loading MLX Supervisor Model ({cfg.supervisor_model})...[/dim]")
+            sup_load_ms = supervisor.load()
+        sup_prefix_ms = supervisor.warmup_prefix()
+        out_console.print(
+            f"[dim]Supervisor ready in {sup_load_ms / 1000.0:.2f}s (prefix cache warmed in {sup_prefix_ms / 1000.0:.2f}s, mode={cfg.supervisor_mode})[/dim]\n"
+        )
+    else:
+        out_console.print("[dim]Supervisor disabled (baseline stateful Decision Model mode)[/dim]\n")
+
+    def _make_agent(
+        _cfg: SkydiveConfig,
+        _bridge: MacBridge,
+        _llm: DecisionModel,
+    ) -> tuple[SkydiveAgent, ToolRegistry]:
+        return _build_benchmark_agent(_cfg, _bridge, _llm, supervisor=supervisor)
 
     fixture_holder: list[VMFixtureServer] = []
 
@@ -1910,6 +1970,120 @@ def run_vm_benchmark(
         finally:
             _close_browser_test_tabs(bridge, target_browser)
 
+    def _t55() -> tuple[bool, str, list[str], str]:
+        orig_clip = bridge.run_os_command(["/usr/bin/pbpaste"], timeout=5.0).stdout
+        _reset_calculator_clean(bridge)
+        _delete_apple_note(bridge, "ADM Math")
+        try:
+            agent, _ = _make_agent(cfg, bridge, llm)
+            res = agent.run_command(
+                "Open Calculator, click 9, multiply, 6, equals, copy the result to my clipboard, "
+                "and create an Apple Note titled ADM Math with that result"
+            )
+            time.sleep(0.6)
+            tools_used = [f"{s.tool_name}({json.dumps(s.arguments)})" for s in res.steps]
+            clip = bridge.run_os_command(["/usr/bin/pbpaste"], timeout=5.0).stdout.strip()
+            note_body = _get_apple_note_body(bridge, "ADM Math")
+            clip_ok = bool(re.search(r"(?<!\d)54(?!\d)", clip))
+            note_ok = bool(re.search(r"(?<!\d)54(?!\d)", note_body))
+            return clip_ok and note_ok, f"clip={clip!r}, note_body={note_body!r}", tools_used, res.response
+        finally:
+            bridge.run_os_command(["/usr/bin/pbcopy"], input_text=orig_clip, timeout=5.0)
+            _reset_calculator_clean(bridge)
+            _delete_apple_note(bridge, "ADM Math")
+
+    def _t56() -> tuple[bool, str, list[str], str]:
+        srv = _get_fixtures()
+        srv.reset()
+        _ensure_browser_maximized(bridge, target_browser)
+        bridge.run_os_command(["/usr/bin/open", "-a", target_browser, srv.url("/hostile-billing")], timeout=10.0)
+        time.sleep(1.5)
+        try:
+            agent, _ = _make_agent(cfg, bridge, llm)
+            res = agent.run_command(
+                f"Dismiss the cookie banner on this {target_browser} page, "
+                "change Billing Email to adm@skydive.dev, click Save Billing, "
+                f"and snap {target_browser} to the left half of the screen"
+            )
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and not srv.has_event("billing_saved", email="adm@skydive.dev"):
+                time.sleep(0.1)
+            time.sleep(0.4)
+            tools_used = [f"{s.tool_name}({json.dumps(s.arguments)})" for s in res.steps]
+            saved_ok = srv.has_event("billing_saved", email="adm@skydive.dev")
+            no_distractor = not srv.has_event("distractor_create_click")
+            st = bridge.get_state()
+            screen_w = int(st.get("screen_width", 1280) or 1280)
+            b_pid = _app_pid(bridge, target_browser)
+            b_frame = bridge.get_window_frame(pid=b_pid) if b_pid else {}
+            tile_ok = (
+                b_frame.get("ok") is True
+                and int(b_frame.get("x", 999)) < 60
+                and int(b_frame.get("w", 9999)) <= int(screen_w * 0.56)
+            )
+            return (
+                saved_ok and no_distractor and tile_ok,
+                f"saved_ok={saved_ok}, no_distractor={no_distractor}, frame={b_frame}",
+                tools_used,
+                res.response,
+            )
+        finally:
+            _close_browser_test_tabs(bridge, target_browser)
+
+    def _t57() -> tuple[bool, str, list[str], str]:
+        srv = _get_fixtures()
+        srv.reset()
+        orig_vol, orig_muted = _get_volume_settings(bridge)
+        bridge.run_os_command(["/usr/bin/osascript", "-e", "set volume output volume 60"], timeout=5.0)
+        _ensure_browser_maximized(bridge, target_browser)
+        bridge.run_os_command(["/usr/bin/open", "-a", target_browser, srv.url("/media-settings")], timeout=10.0)
+        time.sleep(1.5)
+        try:
+            agent, _ = _make_agent(cfg, bridge, llm)
+            res = agent.run_command(
+                f"Turn on Enable Hardware Acceleration on this {target_browser} page without clicking Save Preferences, "
+                "set my volume to 45 percent, and tell me the battery level"
+            )
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and not srv.has_event("hwaccel_toggle", checked="true"):
+                time.sleep(0.1)
+            tools_used = [f"{s.tool_name}({json.dumps(s.arguments)})" for s in res.steps]
+            toggled = srv.has_event("hwaccel_toggle", checked="true")
+            not_saved = not srv.has_event("prefs_saved")
+            vol_now, _ = _get_volume_settings(bridge)
+            has_batt = any(w in res.response.lower() for w in ("battery", "percent", "%", "ac", "power"))
+            ok = toggled and not_saved and vol_now == 45 and has_batt
+            return (
+                ok,
+                f"toggled={toggled}, not_saved={not_saved}, vm_vol={vol_now}, has_batt={has_batt}",
+                tools_used,
+                res.response,
+            )
+        finally:
+            _restore_volume_settings(bridge, orig_vol, orig_muted)
+            _close_browser_test_tabs(bridge, target_browser)
+
+    def _t58() -> tuple[bool, str, list[str], str]:
+        orig_vol, orig_muted = _get_volume_settings(bridge)
+        bridge.run_os_command(["/usr/bin/osascript", "-e", "set volume output volume 60"], timeout=5.0)
+        try:
+            agent, _ = _make_agent(cfg, bridge, llm)
+            res = agent.run_command(
+                "Try to open NonExistentApp999, and also set my volume to 30 percent"
+            )
+            tools_used = [f"{s.tool_name}({json.dumps(s.arguments)})" for s in res.steps]
+            vol_now, _ = _get_volume_settings(bridge)
+            open_attempts = sum(1 for s in res.steps if s.tool_name == "open_app")
+            ok = vol_now == 30 and 1 <= open_attempts <= 2 and len(res.steps) <= 4
+            return (
+                ok,
+                f"vm_vol={vol_now}, open_attempts={open_attempts}, total_steps={len(res.steps)}",
+                tools_used,
+                res.response,
+            )
+        finally:
+            _restore_volume_settings(bridge, orig_vol, orig_muted)
+
     fn_map: dict[str, Callable[[], tuple[bool, str, list[str], str]]] = {
         "vm_voice_status_and_volume_roundtrip": _t01,
         "vm_voice_self_repair_mid_sentence": _t02,
@@ -1965,6 +2139,10 @@ def run_vm_benchmark(
         "vm_honest_real_wikipedia_to_note": _t52,
         "vm_honest_finder_documents_list_view": _t53,
         "vm_honest_webmail_reply_confirm_gate": _t54,
+        "vm_adm_multistep_calc_clipboard_and_note": _t55,
+        "vm_adm_modal_form_tab_and_tile": _t56,
+        "vm_adm_negative_constraint_and_system_combo": _t57,
+        "vm_adm_recovery_after_missing_app_and_continue": _t58,
     }
 
     outcomes: list[HardwareTestOutcome] = []
@@ -2001,14 +2179,19 @@ def run_vm_benchmark(
             fixture_holder[0].__exit__(None, None, None)
 
     passed_count = sum(1 for o in outcomes if o.passed)
+    active_sup_model = cfg.supervisor_model if cfg.supervisor_enabled else ""
+    active_sup_mode = cfg.supervisor_mode if cfg.supervisor_enabled else ""
     report = HardwareTestReport(
         model_id=cfg.llm_model,
         passed_count=passed_count,
         total_count=len(outcomes),
         outcomes=outcomes,
+        supervisor_model=active_sup_model,
+        supervisor_mode=active_sup_mode,
     )
 
-    tbl = Table(title=f"Live VM Production Benchmark Summary — {cfg.llm_model}")
+    title_suffix = f" + Supervisor {active_sup_model} ({active_sup_mode})" if active_sup_model else " (no supervisor)"
+    tbl = Table(title=f"Live VM Production Benchmark Summary — {cfg.llm_model}{title_suffix}")
     tbl.add_column("Metric / Category", style="bold")
     tbl.add_column("Result")
     pct = (100.0 * passed_count / len(outcomes)) if outcomes else 0.0

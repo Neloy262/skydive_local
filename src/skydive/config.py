@@ -24,6 +24,24 @@ class SkydiveConfig:
             "SKYDIVE_LLM_MODEL", "mlx-community/Qwen3-4B-Instruct-2507-4bit"
         )
     )
+    supervisor_enabled: bool = field(
+        default_factory=lambda: os.getenv("SKYDIVE_SUPERVISOR", "1") != "0"
+    )
+    supervisor_mode: str = field(
+        default_factory=lambda: os.getenv("SKYDIVE_SUPERVISOR_MODE", "on_stop").strip().lower()
+        or "on_stop"
+    )
+    supervisor_model: str = field(
+        default_factory=lambda: os.getenv(
+            "SKYDIVE_SUPERVISOR_MODEL", "mlx-community/Qwen3-4B-Instruct-2507-4bit"
+        )
+    )
+    supervisor_max_tokens: int = field(
+        default_factory=lambda: int(os.getenv("SKYDIVE_SUPERVISOR_MAX_TOKENS", "256"))
+    )
+    supervisor_temperature: float = field(
+        default_factory=lambda: float(os.getenv("SKYDIVE_SUPERVISOR_TEMP", "0.0"))
+    )
     max_steps: int = field(
         default_factory=lambda: int(os.getenv("SKYDIVE_MAX_STEPS", "8"))
     )
